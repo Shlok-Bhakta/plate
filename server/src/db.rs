@@ -154,30 +154,67 @@ pub fn open_read_only() -> Result<Connection, String> {
     open_with(&path(), key()?.as_deref(), true)
 }
 
-/// Runs one read-only statement and returns its rows as JSON objects.
-pub fn run_query(db: &Connection, sql: &str) -> Result<Vec<serde_json::Value>, String> {
+/// `food query` stops at this many rows, or at QUERY_MAX_BYTES of values, and says it was truncated.
+pub const QUERY_MAX_ROWS: usize = 10_000;
+const QUERY_MAX_BYTES: usize = 16 << 20;
+/// A query still running after this is interrupted.
+pub const QUERY_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Runs one read-only statement and returns its rows as JSON objects, and whether it was cut short.
+pub fn run_query(db: &Connection, sql: &str) -> Result<(Vec<serde_json::Value>, bool), String> {
+    run_query_within(db, sql, QUERY_DEADLINE)
+}
+
+pub fn run_query_within(db: &Connection, sql: &str, deadline: Duration) -> Result<(Vec<serde_json::Value>, bool), String> {
+    // No single string or blob past the byte budget, so one value can't eat the memory either.
+    db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, QUERY_MAX_BYTES as i32);
     let mut statement = db.prepare(sql).map_err(|e| e.to_string())?;
     if !statement.readonly() {
         return Err("read-only: only SELECT works here".to_string());
     }
     let columns: Vec<String> = statement.column_names().iter().map(|c| c.to_string()).collect();
-    let mut rows = statement.query([]).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        let mut object = serde_json::Map::new();
-        for (i, column) in columns.iter().enumerate() {
-            use rusqlite::types::ValueRef::*;
-            let value = match row.get_ref(i).map_err(|e| e.to_string())? {
-                Null | Blob(_) => serde_json::Value::Null,
-                Integer(n) => n.into(),
-                Real(n) => n.into(),
-                Text(t) => String::from_utf8_lossy(t).into_owned().into(),
-            };
-            object.insert(column.clone(), value);
+    // A watchdog interrupts the statement at the deadline; finishing first sends it home.
+    let interrupt = db.get_interrupt_handle();
+    let (finished, wait) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        if wait.recv_timeout(deadline) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            interrupt.interrupt();
         }
-        out.push(serde_json::Value::Object(object));
-    }
-    Ok(out)
+    });
+    let result = (|| {
+        let mut rows = statement.query([])?;
+        let (mut out, mut bytes) = (Vec::new(), 0);
+        while let Some(row) = rows.next()? {
+            if out.len() == QUERY_MAX_ROWS || bytes > QUERY_MAX_BYTES {
+                return Ok((out, true));
+            }
+            let mut object = serde_json::Map::new();
+            for (i, column) in columns.iter().enumerate() {
+                use rusqlite::types::ValueRef::*;
+                let value = match row.get_ref(i)? {
+                    Null | Blob(_) => serde_json::Value::Null,
+                    Integer(n) => n.into(),
+                    Real(n) => n.into(),
+                    Text(t) => {
+                        bytes += t.len();
+                        String::from_utf8_lossy(t).into_owned().into()
+                    }
+                };
+                bytes += column.len() + 16;
+                object.insert(column.clone(), value);
+            }
+            out.push(serde_json::Value::Object(object));
+        }
+        Ok((out, false))
+    })();
+    drop(finished);
+    let _ = watchdog.join();
+    result.map_err(|e: rusqlite::Error| match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::OperationInterrupted) => {
+            format!("the query ran past {} s and was stopped; add a LIMIT or narrow it", deadline.as_secs_f64())
+        }
+        _ => e.to_string(),
+    })
 }
 
 pub fn meta_get(db: &Connection, key: &str) -> Option<String> {
@@ -313,9 +350,32 @@ mod tests {
         assert!(!raw.windows(12).any(|w| w == b"secret value"));
         assert!(open_with(&path, None, true).is_err());
         let reopened = open_with(&path, Some(KEY), true).unwrap();
-        assert_eq!(run_query(&reopened, "SELECT value FROM meta WHERE key = 'k'").unwrap()[0]["value"], "secret value");
+        assert_eq!(run_query(&reopened, "SELECT value FROM meta WHERE key = 'k'").unwrap().0[0]["value"], "secret value");
         assert!(run_query(&reopened, "DELETE FROM meta").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queries_are_capped_in_rows_and_time() {
+        let db = memory();
+        let endless = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT x FROM c";
+        let started = Instant::now();
+        let (rows, truncated) = run_query(&db, endless).unwrap();
+        assert_eq!((rows.len(), truncated), (QUERY_MAX_ROWS, true));
+        assert_eq!(rows[QUERY_MAX_ROWS - 1]["x"], QUERY_MAX_ROWS as i64);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let (rows, truncated) = run_query(&db, "SELECT 1 AS one").unwrap();
+        assert_eq!((rows.len(), truncated), (1, false));
+        // An endless query with no rows to cut short is interrupted at the deadline.
+        let started = Instant::now();
+        let counting = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
+        let error = run_query_within(&db, counting, Duration::from_millis(300)).unwrap_err();
+        assert!(error.contains("stopped"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // One giant value is refused, not built.
+        assert!(run_query(&db, "SELECT length(randomblob(100000000)) AS big").is_err());
+        // The connection still works after an interrupt.
+        assert_eq!(run_query(&db, "SELECT 2 AS two").unwrap().0[0]["two"], 2);
     }
 
     #[test]

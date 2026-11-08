@@ -155,7 +155,7 @@ pub fn mutations(state: &State, list: &[Value]) -> Result<Value, String> {
         let mut errors = Vec::new();
         for (i, m) in list.iter().enumerate() {
             let (table, op) = (m["table"].as_str().unwrap_or(""), m["op"].as_str().unwrap_or(""));
-            match store::apply(db, table, op, &m["row"]) {
+            match store::apply_from(db, table, op, &m["row"], store::Origin::App) {
                 Ok(outcome) => {
                     applied += usize::from(outcome.applied);
                     if let Some(sent) = m["row"]["id"].as_str().filter(|sent| *sent != outcome.id) {
@@ -173,6 +173,8 @@ pub fn mutations(state: &State, list: &[Value]) -> Result<Value, String> {
 mod tests {
     use super::*;
 
+    const T: i64 = 1_790_000_000_000;
+
     #[test]
     fn query_params_decode() {
         assert_eq!(param("q=chicken+breast&limit=5", "q").unwrap(), "chicken breast");
@@ -185,14 +187,19 @@ mod tests {
     fn mutation_batches_skip_bad_rows_and_report_dedupes() {
         let state = State::new(db::memory());
         let out = mutations(&state, &[
-            json!({"table": "foods", "op": "upsert", "row": {"id": "a", "name": "Oats", "source_ref": "fdc:1", "updated_at": 1}}),
-            json!({"table": "foods", "op": "upsert", "row": {"id": "b", "name": "Oats", "source_ref": "fdc:1", "updated_at": 2}}),
+            json!({"table": "foods", "op": "upsert", "row": {"id": "a", "name": "Oats", "source_ref": "fdc:1", "updated_at": T + 1}}),
+            json!({"table": "foods", "op": "upsert", "row": {"id": "b", "name": "Oats", "source_ref": "fdc:1", "updated_at": T + 2}}),
             json!({"table": "health_days", "op": "upsert", "row": {"id": "2026-11-08"}}),
-            json!({"table": "entries", "op": "upsert", "row": {"id": "e", "food_id": "b", "day": "2026-11-08", "updated_at": 3}}),
+            json!({"table": "entries", "op": "upsert", "row": {"id": "e", "food_id": "b", "day": "2026-11-08", "updated_at": T + 3}}),
+            json!({"table": "entries", "op": "upsert", "row": {"id": "late", "day": "2026-11-08", "updated_at": i64::MAX}}),
+            json!({"table": "entries", "op": "upsert", "row": "not an object"}),
         ]).unwrap();
         assert_eq!(out["applied"], 3);
         assert_eq!(out["ids"]["b"], "a");
         assert_eq!(out["errors"][0]["index"], 2);
+        assert_eq!(out["errors"][1]["index"], 4);
+        assert!(out["errors"][1]["error"].as_str().unwrap().contains("updated_at"));
+        assert_eq!(out["errors"][2]["index"], 5);
         assert_eq!(store::live(&state.lock(), "entries", "e").unwrap().unwrap()["food_id"], "a");
     }
 
@@ -203,7 +210,7 @@ mod tests {
         let started = std::time::Instant::now();
         let handle = std::thread::spawn(move || waiter.wait_past(0, Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(100));
-        mutations(&state, &[json!({"table": "entries", "op": "upsert", "row": {"id": "e", "day": "2026-11-08", "updated_at": 1}})]).unwrap();
+        mutations(&state, &[json!({"table": "entries", "op": "upsert", "row": {"id": "e", "day": "2026-11-08", "updated_at": T + 1}})]).unwrap();
         assert!(handle.join().unwrap() > 0);
         assert!(started.elapsed() < Duration::from_secs(2));
         let started = std::time::Instant::now();

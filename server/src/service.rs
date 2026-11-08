@@ -540,7 +540,12 @@ fn resolve_components(db: &Connection, recipe: &mut Value) -> Result<(), String>
     let mut out = Vec::new();
     for component in recipe["components"].as_array().cloned().unwrap_or_default() {
         let food = if let Some(id) = component["food_id"].as_str() {
-            food_ref(db, id)?
+            match food_ref(db, id) {
+                Ok(food) => food,
+                // A deleted ingredient stays in the recipe, which the store marks partial.
+                Err(_) if store::get(db, "foods", id)?.is_some_and(|row| row.deleted) => json!({"id": id}),
+                Err(e) => return Err(e),
+            }
         } else if let Some(r) = component["source_ref"].as_str().or(component["food"].as_str()) {
             food_ref(db, r)?
         } else if let Some(query) = component["catalog"].as_str() {

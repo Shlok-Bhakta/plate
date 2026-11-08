@@ -77,7 +77,8 @@ pub fn handle(state: &State, line: &str) -> Value {
         "ping" => Ok(json!({"version": db::version(&state.lock())})),
         "query" => (|| {
             let sql = text(r, "sql")?;
-            Ok(json!({"rows": db::run_query(&db::open_read_only()?, sql)?}))
+            let (rows, truncated) = db::run_query(&db::open_read_only()?, sql)?;
+            Ok(json!({"rows": rows, "truncated": truncated}))
         })(),
         "rotate-token" => (|| {
             let grace = r["grace_hours"].as_i64().unwrap_or(48);

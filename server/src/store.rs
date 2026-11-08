@@ -92,6 +92,7 @@ pub fn sync(db: &Connection, since: i64) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+#[derive(Debug)]
 pub struct Outcome {
     pub applied: bool,
     /// The row's id after dedupe: a food whose source_ref already existed maps to the existing food.
@@ -106,8 +107,91 @@ fn food_by_source_ref(db: &Connection, source_ref: &str) -> Option<String> {
     db.query_row("SELECT id FROM foods WHERE source_ref = ?1 AND deleted = 0 ORDER BY version LIMIT 1", [source_ref], |r| r.get(0)).ok()
 }
 
-/// One client or CLI mutation. Last writer wins by `updated_at`; an older write is ignored.
+/// Who sent a write. The app's bad rows are rejected with a per-mutation error; the CLI's
+/// out-of-range timestamps are its own clock's, so they're replaced with now.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Origin {
+    App,
+    Cli,
+}
+
+/// 2020-01-01T00:00:00Z. Nothing in Plate is older.
+const EARLIEST_MS: i64 = 1_577_836_800_000;
+const DAY_MS: i64 = 86_400_000;
+/// The largest row a client may write, as JSON.
+pub const MAX_ROW_BYTES: usize = 256 * 1024;
+
+/// A timestamp field: absent (or null, or 0 for created_at and logged_at, which clients use for
+/// "unknown") is None. Otherwise it must be whole ms from 2020 to a day from now.
+fn timestamp(row: &Map<String, Value>, key: &str, origin: Origin, now: i64) -> Result<Option<i64>, String> {
+    let Some(value) = row.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    if key != "updated_at" && value.as_f64() == Some(0.0) {
+        return Ok(None);
+    }
+    let ms = value.as_i64().or_else(|| value.as_f64().filter(|x| x.fract() == 0.0 && x.abs() < 1e15).map(|x| x as i64));
+    match ms.filter(|ms| (EARLIEST_MS..=now + DAY_MS).contains(ms)) {
+        Some(ms) => Ok(Some(ms)),
+        None if origin == Origin::Cli => Ok(Some(now)),
+        None => Err(format!("{key} must be whole ms since the epoch, from 2020 to a day from now")),
+    }
+}
+
+/// An amount a row may carry: absent or null, or a number from 0 to MAX_AMOUNT.
+fn amount(value: &Value, name: &str) -> Result<(), String> {
+    match value {
+        Value::Null => Ok(()),
+        v if v.as_f64().is_some_and(|x| (0.0..=nutrients::MAX_AMOUNT).contains(&x)) => Ok(()),
+        _ => Err(format!("{name} must be a number from 0 to 1e9")),
+    }
+}
+
+/// The numeric fields clients read, checked on the way in and again after the server's own math,
+/// so a stored row always passes when a client sends it back.
+fn check_amounts(table: &str, row: &Value) -> Result<(), String> {
+    match table {
+        "foods" => {
+            amount(&row["recipe_servings"], "recipe_servings")?;
+            amount(&row["serving"]["amount"], "serving.amount")?;
+            amount(&row["serving"]["grams"], "serving.grams")?;
+            if let Some(portions) = row["portions"].as_array() {
+                for portion in portions {
+                    if !portion.is_object() {
+                        return Err("each portion must be an object".to_string());
+                    }
+                    amount(&portion["grams"], "portion grams")?;
+                }
+            }
+            if let Some(components) = row["components"].as_array() {
+                for component in components {
+                    amount(&component["servings"], "component servings")?;
+                    amount(&component["grams"], "component grams")?;
+                }
+            }
+        }
+        "entries" => {
+            amount(&row["servings"], "servings")?;
+            amount(&row["grams"], "grams")?;
+        }
+        _ => {
+            amount(&row["water_ml"], "water_ml")?;
+            if let Some(split) = row["meal_split"].as_object() {
+                for (meal, share) in split {
+                    amount(share, &format!("meal_split.{meal}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One CLI mutation. See `apply_from`.
 pub fn apply(db: &Connection, table: &str, op: &str, row: &Value) -> Result<Outcome, String> {
+    apply_from(db, table, op, row, Origin::Cli)
+}
+
+/// One client or CLI mutation. Last writer wins by `updated_at`; an older write is ignored. A row
+/// that could hurt a client (too big, a timestamp out of range, a number that isn't one) is an error.
+pub fn apply_from(db: &Connection, table: &str, op: &str, row: &Value, origin: Origin) -> Result<Outcome, String> {
     if !matches!(table, "foods" | "entries" | "goals") {
         return Err(format!("{table:?} can't be written; use foods, entries or goals"));
     }
@@ -115,6 +199,9 @@ pub fn apply(db: &Connection, table: &str, op: &str, row: &Value) -> Result<Outc
         return Err(format!("unknown op {op:?}"));
     }
     let mut data = row.as_object().cloned().ok_or("row must be an object")?;
+    if row.to_string().len() > MAX_ROW_BYTES {
+        return Err("row is over 256 KB".to_string());
+    }
     let mut id = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 128)
         .ok_or("row needs an id")?.to_string();
     if table == "goals" && id != "current" {
@@ -123,7 +210,14 @@ pub fn apply(db: &Connection, table: &str, op: &str, row: &Value) -> Result<Outc
     if table == "foods" {
         id = resolve_alias(db, &id);
     }
-    let updated_at = data.get("updated_at").and_then(Value::as_f64).map(|t| t as i64).unwrap_or_else(time::now_ms);
+    let now = time::now_ms();
+    let updated_at = timestamp(&data, "updated_at", origin, now)?.unwrap_or(now);
+    for key in ["created_at", "logged_at"] {
+        match timestamp(&data, key, origin, now)? {
+            Some(ms) => data.insert(key.into(), json!(ms)),
+            None => data.remove(key),
+        };
+    }
     let existing = get(db, table, &id)?;
     if existing.as_ref().is_some_and(|e| e.updated_at > updated_at) {
         return Ok(Outcome { applied: false, id });
@@ -131,6 +225,7 @@ pub fn apply(db: &Connection, table: &str, op: &str, row: &Value) -> Result<Outc
     data.insert("id".into(), json!(id));
     data.insert("updated_at".into(), json!(updated_at));
     data.remove("version");
+    let was_live = existing.as_ref().is_some_and(|e| !e.deleted);
 
     if op == "delete" {
         let mut tomb = existing.as_ref().and_then(|e| e.data.as_object().cloned()).unwrap_or_default();
@@ -142,14 +237,27 @@ pub fn apply(db: &Connection, table: &str, op: &str, row: &Value) -> Result<Outc
             return Ok(Outcome { applied: false, id });
         }
         put(db, table, &tomb)?;
+        if table == "foods" && was_live {
+            recompute_dependents(db, &id)?;
+        }
         return Ok(Outcome { applied: true, id });
     }
 
-    let deleted = data.get("deleted").and_then(Value::as_bool).unwrap_or(false);
+    let deleted = match data.get("deleted") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("deleted must be true or false".to_string()),
+    };
     data.insert("deleted".into(), json!(deleted));
     let mut value = Value::Object(data);
+    if !deleted {
+        check_amounts(table, &value)?;
+    }
     match table {
         "foods" => {
+            if !value["kind"].is_null() && !matches!(value["kind"].as_str(), Some("food" | "recipe" | "quick")) {
+                return Err("kind must be food, recipe or quick".to_string());
+            }
             normalize_food(&mut value);
             let source_ref = value["source_ref"].as_str().unwrap_or("").to_string();
             if existing.is_none() && !deleted && !source_ref.is_empty() {
@@ -157,7 +265,7 @@ pub fn apply(db: &Connection, table: &str, op: &str, row: &Value) -> Result<Outc
                     return merge_duplicate(db, &id, &original, &value);
                 }
             }
-            if value["kind"] == "recipe" {
+            if value["kind"] == "recipe" && !deleted {
                 compute_recipe(db, &mut value)?;
             }
         }
@@ -170,10 +278,17 @@ pub fn apply(db: &Connection, table: &str, op: &str, row: &Value) -> Result<Outc
             goals::apply_targets(&mut value);
         }
     }
+    if !deleted {
+        check_amounts(table, &value)?;
+    }
     if existing.as_ref().is_some_and(|e| e.data == value) {
         return Ok(Outcome { applied: false, id });
     }
     put(db, table, &value)?;
+    if table == "foods" && was_live == deleted && existing.is_some() {
+        // Deleted, or back from the dead: the recipes using it count it again, or stop counting it.
+        recompute_dependents(db, &id)?;
+    }
     Ok(Outcome { applied: true, id })
 }
 
@@ -234,7 +349,10 @@ fn normalize_entry(db: &Connection, entry: &mut Value) {
     }
     let logged_at = entry["logged_at"].as_i64().unwrap_or_else(|| entry["updated_at"].as_i64().unwrap_or_else(time::now_ms));
     entry["logged_at"] = json!(logged_at);
-    if entry["day"].as_str().and_then(time::parse_day).is_none() {
+    let day_ok = entry["day"].as_str().is_some_and(|d| {
+        time::parse_day(d).map(time::format_day).as_deref() == Some(d) && ("2000".."2101").contains(&&d[..4])
+    });
+    if !day_ok {
         entry["day"] = json!(time::day_of(logged_at));
     }
     if !matches!(entry["meal"].as_str(), Some("breakfast" | "lunch" | "dinner" | "snack")) {
@@ -263,17 +381,36 @@ pub fn recipe_math(parts: &[(Value, f64)], recipe_servings: f64) -> (Value, Opti
 }
 
 /// Resolves each component's food (and grams to servings) and recomputes the recipe's nutrients.
+/// A component whose food is gone (deleted, or never synced) stays in `components` but is left out
+/// of the math, and the recipe says so with `partial: true` and `missing_food_ids`.
 fn compute_recipe(db: &Connection, recipe: &mut Value) -> Result<(), String> {
-    let components = recipe["components"].as_array().cloned().unwrap_or_default();
+    let components = match &recipe["components"] {
+        Value::Null => Vec::new(),
+        Value::Array(list) => list.clone(),
+        _ => return Err("components must be a list".to_string()),
+    };
     let mut parts = Vec::new();
     let mut resolved = Vec::new();
+    let mut missing = Vec::new();
     for component in components {
-        let Some(food_id) = component["food_id"].as_str() else { continue };
+        let food_id = component["food_id"].as_str().filter(|id| !id.is_empty()).ok_or("each recipe component needs a food_id")?;
         let food_id = resolve_alias(db, food_id);
+        if recipe["id"] == food_id.as_str() {
+            return Err("a recipe can't contain itself".to_string());
+        }
+        let (servings, grams) = (component["servings"].as_f64(), component["grams"].as_f64());
         let Some(food) = live(db, "foods", &food_id)? else {
-            return Err(format!("recipe component {food_id} is not a food"));
+            let mut kept = json!({"food_id": food_id});
+            match (servings, grams) {
+                (Some(s), _) => kept["servings"] = json!(s),
+                (None, Some(g)) => kept["grams"] = json!(g),
+                (None, None) => kept["servings"] = json!(1.0),
+            }
+            resolved.push(kept);
+            missing.push(json!(food_id));
+            continue;
         };
-        let servings = match (component["servings"].as_f64(), component["grams"].as_f64()) {
+        let servings = match (servings, grams) {
             (Some(s), _) => s,
             (None, Some(g)) => g / serving_grams(&food).ok_or_else(|| format!("{} has no gram weight; give servings", food["name"]))?,
             (None, None) => 1.0,
@@ -285,13 +422,47 @@ fn compute_recipe(db: &Connection, recipe: &mut Value) -> Result<(), String> {
     let (per_serving, grams) = recipe_math(&parts, recipe_servings);
     recipe["components"] = Value::Array(resolved);
     recipe["recipe_servings"] = json!(recipe_servings);
-    recipe["nutrients"] = per_serving;
+    recipe["nutrients"] = Value::Object(nutrients::clean(&per_serving));
     let mut serving = json!({"amount": 1, "unit": "serving"});
-    if let Some(g) = grams {
+    if let Some(g) = grams.filter(|g| *g <= nutrients::MAX_AMOUNT) {
         serving["grams"] = json!(g);
     }
     recipe["serving"] = serving;
     recipe["source"] = json!("recipe");
+    let object = recipe.as_object_mut().ok_or("a recipe must be an object")?;
+    if missing.is_empty() {
+        object.remove("partial");
+        object.remove("missing_food_ids");
+    } else {
+        object.insert("partial".into(), json!(true));
+        object.insert("missing_food_ids".into(), Value::Array(missing));
+    }
+    Ok(())
+}
+
+/// After a food is deleted (or comes back), recomputes the live recipes that use it, and the
+/// recipes that use those. Like the goals recompute, this keeps each recipe's `updated_at`, so a
+/// client's newer edit still wins; the new version is what tells clients.
+fn recompute_dependents(db: &Connection, food_id: &str) -> Result<(), String> {
+    let mut queue = vec![food_id.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(changed) = queue.pop() {
+        if !seen.insert(changed.clone()) {
+            continue;
+        }
+        let quoted = json!(changed).to_string();
+        for recipe in select(db, "foods", "kind = 'recipe' AND instr(data, ?1) > 0", &[&quoted])? {
+            let uses = recipe["components"].as_array().is_some_and(|list| list.iter().any(|c| c["food_id"] == changed.as_str()));
+            let Some(id) = recipe["id"].as_str().filter(|_| uses).map(str::to_string) else { continue };
+            let mut updated = recipe.clone();
+            // A recipe that no longer computes keeps what it had; its next write reports why.
+            if compute_recipe(db, &mut updated).is_err() || check_amounts("foods", &updated).is_err() || updated == recipe {
+                continue;
+            }
+            put(db, "foods", &updated)?;
+            queue.push(id);
+        }
+    }
     Ok(())
 }
 
@@ -373,6 +544,9 @@ pub fn select(db: &Connection, table: &str, clause: &str, args: &[&dyn rusqlite:
 mod tests {
     use super::*;
 
+    /// 2026-09-21, a real clock time: writes are checked against 2020 to a day from now.
+    const T: i64 = 1_790_000_000_000;
+
     fn upsert(db: &Connection, table: &str, row: Value) -> Outcome {
         apply(db, table, "upsert", &row).unwrap()
     }
@@ -380,16 +554,16 @@ mod tests {
     #[test]
     fn sync_returns_rows_past_a_version_with_tombstones() {
         let db = db::memory();
-        upsert(&db, "foods", json!({"id": "a", "name": "Apple", "updated_at": 10, "nutrients": {"kcal": 95}}));
+        upsert(&db, "foods", json!({"id": "a", "name": "Apple", "updated_at": T + 10, "nutrients": {"kcal": 95}}));
         let v1 = db::version(&db);
-        upsert(&db, "entries", json!({"id": "e1", "day": "2026-11-08", "meal": "lunch", "name": "Apple", "updated_at": 11, "nutrients": {"kcal": 95}}));
+        upsert(&db, "entries", json!({"id": "e1", "day": "2026-11-08", "meal": "lunch", "name": "Apple", "updated_at": T + 11, "nutrients": {"kcal": 95}}));
         let full = sync(&db, 0).unwrap();
         assert_eq!(full["foods"].as_array().unwrap().len(), 1);
         assert_eq!(full["entries"].as_array().unwrap().len(), 1);
         let since = sync(&db, v1).unwrap();
         assert_eq!(since["foods"].as_array().unwrap().len(), 0);
         assert_eq!(since["entries"][0]["id"], "e1");
-        apply(&db, "entries", "delete", &json!({"id": "e1", "updated_at": 12})).unwrap();
+        apply(&db, "entries", "delete", &json!({"id": "e1", "updated_at": T + 12})).unwrap();
         let after = sync(&db, since["version"].as_i64().unwrap()).unwrap();
         assert_eq!(after["entries"][0]["deleted"], true);
         assert_eq!(after["entries"][0]["name"], "Apple");
@@ -399,15 +573,15 @@ mod tests {
     #[test]
     fn last_writer_wins_and_repeats_are_idempotent() {
         let db = db::memory();
-        assert!(upsert(&db, "entries", json!({"id": "e", "name": "new", "servings": 2, "updated_at": 200, "day": "2026-11-08"})).applied);
-        assert!(!upsert(&db, "entries", json!({"id": "e", "name": "old", "updated_at": 100, "day": "2026-11-08"})).applied);
+        assert!(upsert(&db, "entries", json!({"id": "e", "name": "new", "servings": 2, "updated_at": T + 200, "day": "2026-11-08"})).applied);
+        assert!(!upsert(&db, "entries", json!({"id": "e", "name": "old", "updated_at": T + 100, "day": "2026-11-08"})).applied);
         assert_eq!(live(&db, "entries", "e").unwrap().unwrap()["name"], "new");
         let v = db::version(&db);
-        assert!(!upsert(&db, "entries", json!({"id": "e", "name": "new", "servings": 2, "updated_at": 200, "day": "2026-11-08"})).applied);
+        assert!(!upsert(&db, "entries", json!({"id": "e", "name": "new", "servings": 2, "updated_at": T + 200, "day": "2026-11-08"})).applied);
         assert_eq!(db::version(&db), v, "a repeat doesn't bump the version");
         // An old delete loses to a newer write, too.
-        assert!(!apply(&db, "entries", "delete", &json!({"id": "e", "updated_at": 150})).unwrap().applied);
-        assert!(apply(&db, "entries", "delete", &json!({"id": "e", "updated_at": 300})).unwrap().applied);
+        assert!(!apply(&db, "entries", "delete", &json!({"id": "e", "updated_at": T + 150})).unwrap().applied);
+        assert!(apply(&db, "entries", "delete", &json!({"id": "e", "updated_at": T + 300})).unwrap().applied);
         assert!(live(&db, "entries", "e").unwrap().is_none());
         assert!(apply(&db, "health_days", "upsert", &json!({"id": "x"})).is_err());
     }
@@ -415,16 +589,16 @@ mod tests {
     #[test]
     fn foods_dedupe_by_source_ref() {
         let db = db::memory();
-        upsert(&db, "foods", json!({"id": "first", "name": "Bananas, raw", "source_ref": "fdc:173944", "updated_at": 1}));
-        let second = upsert(&db, "foods", json!({"id": "second", "name": "Bananas, raw", "source_ref": "fdc:173944", "favorite": true, "updated_at": 2}));
+        upsert(&db, "foods", json!({"id": "first", "name": "Bananas, raw", "source_ref": "fdc:173944", "updated_at": T + 1}));
+        let second = upsert(&db, "foods", json!({"id": "second", "name": "Bananas, raw", "source_ref": "fdc:173944", "favorite": true, "updated_at": T + 2}));
         assert_eq!(second.id, "first");
         assert_eq!(get(&db, "foods", "second").unwrap().unwrap().deleted, true);
         assert_eq!(live(&db, "foods", "first").unwrap().unwrap()["favorite"], true);
-        let entry = upsert(&db, "entries", json!({"id": "e", "food_id": "second", "updated_at": 3, "day": "2026-11-08"}));
+        let entry = upsert(&db, "entries", json!({"id": "e", "food_id": "second", "updated_at": T + 3, "day": "2026-11-08"}));
         assert!(entry.applied);
         assert_eq!(live(&db, "entries", "e").unwrap().unwrap()["food_id"], "first");
         // Later writes to the alias land on the original.
-        upsert(&db, "foods", json!({"id": "second", "name": "Banana", "source_ref": "fdc:173944", "updated_at": 4}));
+        upsert(&db, "foods", json!({"id": "second", "name": "Banana", "source_ref": "fdc:173944", "updated_at": T + 4}));
         assert_eq!(live(&db, "foods", "first").unwrap().unwrap()["name"], "Banana");
     }
 
@@ -432,10 +606,10 @@ mod tests {
     fn recipes_are_recomputed_on_the_server() {
         let db = db::memory();
         upsert(&db, "foods", json!({"id": "oats", "name": "Oats", "serving": {"amount": 1, "unit": "cup", "grams": 80},
-                                     "nutrients": {"kcal": 300, "protein": 10, "fiber": 8}, "updated_at": 1}));
+                                     "nutrients": {"kcal": 300, "protein": 10, "fiber": 8}, "updated_at": T + 1}));
         upsert(&db, "foods", json!({"id": "milk", "name": "Milk", "serving": {"amount": 1, "unit": "cup", "grams": 244},
-                                     "nutrients": {"kcal": 120, "protein": 8}, "updated_at": 1}));
-        upsert(&db, "foods", json!({"id": "r", "kind": "recipe", "name": "Overnight oats", "recipe_servings": 2, "updated_at": 2,
+                                     "nutrients": {"kcal": 120, "protein": 8}, "updated_at": T + 1}));
+        upsert(&db, "foods", json!({"id": "r", "kind": "recipe", "name": "Overnight oats", "recipe_servings": 2, "updated_at": T + 2,
                                      "nutrients": {"kcal": 1},
                                      "components": [{"food_id": "oats", "servings": 2}, {"food_id": "milk", "grams": 244}]}));
         let recipe = live(&db, "foods", "r").unwrap().unwrap();
@@ -444,6 +618,122 @@ mod tests {
         assert_eq!(recipe["components"][1]["servings"], json!(1.0));
         let (per, grams) = recipe_math(&[(json!({"nutrients": {"kcal": 100}}), 3.0)], 4.0);
         assert_eq!((per, grams), (json!({"kcal": 75.0}), None));
+    }
+
+    #[test]
+    fn a_deleted_ingredient_leaves_a_partial_recipe_that_still_takes_writes() {
+        let db = db::memory();
+        let app = |row: Value| apply_from(&db, "foods", "upsert", &row, Origin::App);
+        upsert(&db, "foods", json!({"id": "oats", "name": "Oats", "nutrients": {"kcal": 300, "protein": 10}, "updated_at": T + 1}));
+        upsert(&db, "foods", json!({"id": "milk", "name": "Milk", "serving": {"amount": 1, "unit": "cup", "grams": 244},
+                                     "nutrients": {"kcal": 120, "protein": 8}, "updated_at": T + 1}));
+        let recipe = json!({"id": "r", "kind": "recipe", "name": "Overnight oats", "updated_at": T + 2,
+                            "components": [{"food_id": "oats", "servings": 1}, {"food_id": "milk", "grams": 244}]});
+        app(recipe.clone()).unwrap();
+        upsert(&db, "foods", json!({"id": "bowl", "kind": "recipe", "name": "Oats bowl", "updated_at": T + 3,
+                                     "components": [{"food_id": "r", "servings": 2}]}));
+        assert_eq!(live(&db, "foods", "bowl").unwrap().unwrap()["nutrients"]["kcal"], json!(840.0));
+
+        // Deleting the milk recomputes the recipe, and the recipe that uses it, keeping updated_at.
+        apply_from(&db, "foods", "delete", &json!({"id": "milk", "updated_at": T + 4}), Origin::App).unwrap();
+        let r = live(&db, "foods", "r").unwrap().unwrap();
+        assert_eq!(r["nutrients"], json!({"kcal": 300.0, "protein": 10.0}));
+        assert_eq!((r["partial"].clone(), r["missing_food_ids"].clone()), (json!(true), json!(["milk"])));
+        assert_eq!(r["components"][1], json!({"food_id": "milk", "servings": 1.0}), "the deleted ingredient stays listed");
+        assert_eq!(r["updated_at"], json!(T + 2));
+        assert_eq!(live(&db, "foods", "bowl").unwrap().unwrap()["nutrients"]["kcal"], json!(600.0));
+
+        // Renaming and favoriting it still work, from the app and from the CLI.
+        let mut renamed = recipe.clone();
+        renamed["name"] = json!("Oats, no milk");
+        renamed["updated_at"] = json!(T + 5);
+        assert!(app(renamed).unwrap().applied);
+        let mut fav = live(&db, "foods", "r").unwrap().unwrap();
+        fav["favorite"] = json!(true);
+        fav["updated_at"] = json!(T + 6);
+        assert!(apply(&db, "foods", "upsert", &fav).unwrap().applied);
+        let r = live(&db, "foods", "r").unwrap().unwrap();
+        assert_eq!((r["name"].as_str(), r["favorite"].as_bool(), r["partial"].as_bool()), (Some("Oats, no milk"), Some(true), Some(true)));
+
+        // A recipe whose every ingredient is gone is empty, not an error.
+        apply(&db, "foods", "delete", &json!({"id": "oats", "updated_at": T + 7})).unwrap();
+        let r = live(&db, "foods", "r").unwrap().unwrap();
+        assert_eq!((r["nutrients"].clone(), r["missing_food_ids"].clone()), (json!({}), json!(["oats", "milk"])));
+
+        // Bringing the milk back heals it.
+        upsert(&db, "foods", json!({"id": "milk", "name": "Milk", "serving": {"amount": 1, "unit": "cup", "grams": 244},
+                                     "nutrients": {"kcal": 120, "protein": 8}, "updated_at": T + 8}));
+        let r = live(&db, "foods", "r").unwrap().unwrap();
+        assert_eq!(r["nutrients"]["kcal"], json!(120.0));
+        assert_eq!(r["missing_food_ids"], json!(["oats"]));
+
+        // Malformed recipes are still rejected.
+        let bad = |components: Value| app(json!({"id": "x", "kind": "recipe", "name": "X", "updated_at": T + 9, "components": components}));
+        assert!(bad(json!("oats")).is_err());
+        assert!(bad(json!([{"servings": 1}])).is_err());
+        assert!(bad(json!([{"food_id": "milk", "servings": -1}])).is_err());
+        assert!(bad(json!([{"food_id": "milk", "servings": "2"}])).is_err());
+        assert!(bad(json!([{"food_id": "x", "servings": 1}])).is_err(), "a recipe can't contain itself");
+        assert!(bad(json!([{"food_id": "milk", "servings": 2}])).is_ok());
+    }
+
+    #[test]
+    fn timestamps_out_of_range_are_rejected_from_the_app_and_clamped_from_the_cli() {
+        let db = db::memory();
+        let app = |table: &str, row: Value| apply_from(&db, table, "upsert", &row, Origin::App);
+        for bad in [json!(i64::MAX), json!(u64::MAX), json!(1e300), json!(-1), json!(0), json!(1_500_000_000_000_i64),
+                    json!(time::now_ms() + 2 * DAY_MS), json!("1790000000000"), json!(1.79e12 + 0.5), json!(true)] {
+            let error = app("entries", json!({"id": "e", "day": "2026-11-08", "updated_at": bad})).unwrap_err();
+            assert!(error.contains("updated_at"), "{bad}: {error}");
+            if bad != json!(0) {
+                assert!(app("entries", json!({"id": "e", "day": "2026-11-08", "updated_at": T, "logged_at": bad})).is_err());
+                assert!(app("foods", json!({"id": "f", "name": "F", "updated_at": T, "created_at": bad})).is_err());
+            }
+        }
+        assert!(get(&db, "entries", "e").unwrap().is_none() && get(&db, "foods", "f").unwrap().is_none());
+        // Whole floats are fine, and 0 means unknown for created_at and logged_at.
+        app("foods", json!({"id": "f", "name": "F", "updated_at": 1.79e12, "created_at": 0})).unwrap();
+        assert_eq!(live(&db, "foods", "f").unwrap().unwrap()["created_at"], json!(1_790_000_000_000_i64));
+        app("entries", json!({"id": "e", "day": "2026-11-08", "updated_at": T, "logged_at": 0})).unwrap();
+        assert_eq!(live(&db, "entries", "e").unwrap().unwrap()["logged_at"], json!(T));
+        // The CLI's bad clock becomes now.
+        let before = time::now_ms();
+        apply(&db, "entries", "upsert", &json!({"id": "c", "day": "2026-11-08", "updated_at": i64::MAX, "logged_at": 1e300})).unwrap();
+        let row = get(&db, "entries", "c").unwrap().unwrap();
+        assert!(row.updated_at >= before && row.updated_at <= time::now_ms());
+        assert!(row.data["logged_at"].as_i64().is_some_and(|t| t >= before));
+    }
+
+    #[test]
+    fn rows_that_could_hurt_a_client_are_rejected() {
+        let db = db::memory();
+        let app = |table: &str, row: Value| apply_from(&db, table, "upsert", &row, Origin::App);
+        let entry = |extra: Value| {
+            let mut row = json!({"id": "e", "day": "2026-11-08", "updated_at": T});
+            row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            row
+        };
+        assert!(app("entries", json!(["not", "an", "object"])).is_err());
+        assert!(app("entries", json!("text")).is_err());
+        assert!(app("entries", entry(json!({"servings": "2"}))).is_err());
+        assert!(app("entries", entry(json!({"servings": -2}))).is_err());
+        assert!(app("entries", entry(json!({"grams": 1e300}))).is_err());
+        assert!(app("entries", entry(json!({"deleted": "yes"}))).is_err());
+        assert!(app("entries", entry(json!({"note": "x".repeat(MAX_ROW_BYTES)}))).is_err());
+        assert!(app("foods", json!({"id": "f", "name": "F", "updated_at": T, "serving": {"amount": 1, "grams": "lots"}})).is_err());
+        assert!(app("foods", json!({"id": "f", "name": "F", "updated_at": T, "portions": [{"label": "cup", "grams": -5}]})).is_err());
+        assert!(app("foods", json!({"id": "f", "name": "F", "updated_at": T, "portions": ["cup"]})).is_err());
+        assert!(app("foods", json!({"id": "f", "name": "F", "updated_at": T, "kind": "drink"})).is_err());
+        assert!(app("goals", json!({"id": "current", "updated_at": T, "water_ml": 1e300})).is_err());
+        assert!(app("goals", json!({"id": "current", "updated_at": T, "meal_split": {"lunch": "most"}})).is_err());
+        assert_eq!(db::version(&db), 0, "nothing was written");
+        // Nutrients stay lenient: nonsense values are dropped, so unknown stays unknown.
+        app("entries", entry(json!({"servings": null, "note": "x".repeat(1000), "nutrients": {"kcal": 1e300, "protein": 5}}))).unwrap();
+        let saved = live(&db, "entries", "e").unwrap().unwrap();
+        assert_eq!((saved["nutrients"].clone(), saved["servings"].clone()), (json!({"protein": 5.0}), json!(1)));
+        // A day that doesn't exist comes from logged_at instead.
+        app("entries", json!({"id": "d", "day": "2026-02-31", "logged_at": T, "updated_at": T})).unwrap();
+        assert_eq!(live(&db, "entries", "d").unwrap().unwrap()["day"], json!(time::day_of(T)));
     }
 
     #[test]

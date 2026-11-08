@@ -210,6 +210,9 @@ pub fn run(raw: &[String]) -> Result<(), String> {
             let sql = args.positional.join(" ");
             let reply = call(json!({"cmd": "query", "sql": sql}))?;
             println!("{}", serde_json::to_string_pretty(&reply["rows"]).unwrap_or_default());
+            if reply["truncated"] == true {
+                eprintln!("truncated: only the first {} rows (or 16 MB) came back; add a LIMIT or aggregate", reply["rows"].as_array().map_or(0, Vec::len));
+            }
         }
         "rotate-token" => {
             let grace = args.pos(0).map(|h| h.parse::<i64>().map_err(|_| USAGE.to_string())).transpose()?.unwrap_or(48);
@@ -434,6 +437,10 @@ fn food_detail(f: &Value) -> String {
     if !portions.is_empty() { out.push_str(&format!("\n  portions: {}", portions.join(", "))); }
     if let Some(id) = f["id"].as_str() { out.push_str(&format!("\n  id {id}")); }
     if let Some(code) = f["barcode"].as_str() { out.push_str(&format!(" · barcode {code}")); }
+    if f["partial"] == true {
+        let n = f["missing_food_ids"].as_array().map_or(0, Vec::len);
+        out.push_str(&format!("\n  partial: {n} deleted ingredient(s) left out of the nutrients"));
+    }
     out
 }
 

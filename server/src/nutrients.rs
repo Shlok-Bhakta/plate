@@ -85,12 +85,16 @@ pub fn round(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
 
-/// Keeps only known keys with finite numbers.
+/// The largest amount a row may carry (grams, servings, a nutrient): far past any real food, and
+/// small enough that clients can turn it into an integer.
+pub const MAX_AMOUNT: f64 = 1e9;
+
+/// Keeps only known keys with numbers from 0 to MAX_AMOUNT.
 pub fn clean(map: &Value) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(object) = map.as_object() {
         for (key, value) in object {
-            if let (Some(_), Some(x)) = (find(key), value.as_f64().filter(|x| x.is_finite() && *x >= 0.0)) {
+            if let (Some(_), Some(x)) = (find(key), value.as_f64().filter(|x| (0.0..=MAX_AMOUNT).contains(x))) {
                 out.insert(key.clone(), json!(round(x)));
             }
         }
@@ -136,7 +140,7 @@ mod tests {
         let half = scale(&json!({"kcal": 90, "protein": 18}), 0.5);
         assert_eq!(half, json!({"kcal": 45.0, "protein": 9.0}));
         assert!(half.get("fat").is_none());
-        let cleaned = clean(&json!({"kcal": 10, "bogus": 3, "fat": -1, "sodium": "x"}));
+        let cleaned = clean(&json!({"kcal": 10, "bogus": 3, "fat": -1, "sodium": "x", "iron": 1e300}));
         assert_eq!(Value::Object(cleaned), json!({"kcal": 10.0}));
     }
 }

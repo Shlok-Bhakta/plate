@@ -262,10 +262,10 @@ mod tests {
     #[test]
     fn recompute_keeps_updated_at() {
         let db = db::memory();
-        store::apply(&db, "goals", "upsert", &json!({"id": "current", "plan": "cut", "updated_at": 1234})).unwrap();
+        store::apply(&db, "goals", "upsert", &json!({"id": "current", "plan": "cut", "updated_at": 1_790_000_000_000_i64})).unwrap();
         db::meta_set(&db, "profile", &profile().to_string()).unwrap();
         let goals = recompute(&db).unwrap();
-        assert_eq!(goals["updated_at"], json!(1234));
+        assert_eq!(goals["updated_at"], json!(1_790_000_000_000_i64));
         assert_eq!(goals["plan"], "cut");
         assert!(goals["basis"]["bmr"].is_number());
         let v = db::version(&db);

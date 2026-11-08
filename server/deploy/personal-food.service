@@ -18,6 +18,8 @@ RuntimeDirectoryMode=0755
 Restart=always
 RestartSec=5
 UMask=0077
+# A backstop: the service idles at a few MB, so a runaway gets killed and restarted, not the host.
+MemoryMax=1G
 
 # Same hardening as personal-health.service. Network out stays open for Open Food Facts.
 ProtectSystem=strict
