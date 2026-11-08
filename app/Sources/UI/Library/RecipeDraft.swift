@@ -77,22 +77,32 @@ final class RecipeDraft {
 }
 
 extension Food {
-    /// "600 g", "1 cup · 80 g", "2 × 1 cup · 490 g", or "1½ breast · 258 g".
-    func amountText(_ unit: AmountUnit, _ amount: Double) -> String {
+    /// "600 g", "1 cup · 80 g", "2 × 1 cup · 490 g", or "1½ breast · 258 g"; in US units "21 oz",
+    /// "1 cup · 2.8 oz". A weight entered in the other unit shows the preferred one after it: "600 g · 21 oz".
+    func amountText(_ unit: AmountUnit, _ amount: Double, _ u: Units) -> String {
         let main: String
+        let g = grams(per: unit).map { $0 * amount }
         switch unit {
-        case .grams: return "\(Fmt.grams(amount)) g"
-        case .ounces: main = "\(Fmt.trim(amount)) oz"
-        case .portion(let i):
-            let label = portions.indices.contains(i) ? portions[i].label : "portion"
+        case .grams:
+            main = "\(Fmt.grams(amount)) g"
+            if u.food == .g { return main }
+        case .ounces:
+            main = "\(Fmt.foodInput(amount, .oz)) oz"
+            if u.food == .oz { return main }
+        case .portion:
+            let label = unitName(unit, u)
+            if Fmt.isWeightLabel(label), let g { return Fmt.foodWeight(g, u) }
             main = abs(amount - 1) < 0.001 ? label : "\(Fmt.servings(amount)) × \(label)"
         case .serving:
             let total = amount * serving.amount
-            main = serving.unit == "g" ? "\(Fmt.grams(total)) g" : "\(Fmt.servings(total)) \(Self.plural(serving.unit, total))"
-            if serving.unit == "g" { return main }
+            if Fmt.isWeightLabel(serving.unit) || Fmt.isWeightLabel(servingName) {
+                if let g { return Fmt.foodWeight(g, u) }
+                if let m = Fmt.measure(serving.unit), m.unit == "g" { return Fmt.foodWeight(total * m.amount, u) }
+            }
+            main = "\(Fmt.servings(total)) \(Self.plural(serving.unit, total))"
         }
-        guard let g = grams(per: unit).map({ $0 * amount }), g > 0 else { return main }
-        return "\(main) · \(Fmt.grams(g)) g"
+        guard let g, g > 0 else { return main }
+        return "\(main) · \(Fmt.foodWeight(g, u))"
     }
 
     /// "cup" → "cups" for countable serving nouns; other units ("tbsp", "medium", "oz") stay as they are.

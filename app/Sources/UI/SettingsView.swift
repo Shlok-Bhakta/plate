@@ -7,6 +7,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(Store.self) private var store
+    @Environment(\.units) private var units
     @State private var expanded: String?
     @State private var showMicros = false
     @State private var showSplit = false
@@ -18,6 +19,7 @@ struct SettingsView: View {
             Form {
                 ServerSection()
                 HealthSection(showActivity: $showHealthActivity).id("health")
+                UnitsSection().id("units")
                 if let g = store.goals {
                     goalsSection(g)
                     BasisSection(goals: g).id("basis")
@@ -35,15 +37,15 @@ struct SettingsView: View {
             .navigationDestination(isPresented: $showHealthActivity) { HealthActivityView() }
             .onChange(of: store.goals?.version) { _, v in GoalsRecalc.shared.observe(v) }
             .task {
-                // Debug: -PlateScreen goals | basis | about | health | micros | mealsplit | limits | healthlog
+                // Debug: -PlateScreen goals | basis | units | about | health | micros | mealsplit | limits | healthlog
                 switch UserDefaults.standard.string(forKey: "PlateScreen") {
                 case "micros": showMicros = true
                 case "mealsplit": showSplit = true
                 case "limits": showLimits = true
                 case "healthlog": showHealthActivity = true
-                case let target? where ["goals", "basis", "about", "health"].contains(target):
+                case let target? where ["goals", "basis", "units", "about", "health"].contains(target):
                     try? await Task.sleep(for: .milliseconds(500))
-                    proxy.scrollTo(target, anchor: target == "health" ? .center : .top)
+                    proxy.scrollTo(target, anchor: target == "health" || target == "units" ? .center : .top)
                 default: break
                 }
                 if let key = UserDefaults.standard.string(forKey: "PlateGoalEdit") { expanded = key }
@@ -117,9 +119,9 @@ struct SettingsView: View {
 
     private func planCaption(_ g: Goals) -> String {
         switch g.plan {
-        case "cut": "TDEE − 20% · protein 2.0 g per kg"
-        case "bulk": "TDEE + 10% · protein 1.8 g per kg"
-        default: "Eat what you burn · protein 1.8 g per kg"
+        case "cut": "TDEE − 20% · protein \(Fmt.perBodyWeight(2.0, units))"
+        case "bulk": "TDEE + 10% · protein \(Fmt.perBodyWeight(1.8, units))"
+        default: "Eat what you burn · protein \(Fmt.perBodyWeight(1.8, units))"
         }
     }
 
@@ -314,6 +316,7 @@ struct LastSyncText: View {
 /// "How your goal is set": the auto basis in plain language and as a small aligned equation.
 private struct BasisSection: View {
     var goals: Goals
+    @Environment(\.units) private var units
 
     var body: some View {
         if let b = goals.basis, b.bmr != nil || b.tdee != nil || b.note != nil {
@@ -380,8 +383,8 @@ private struct BasisSection: View {
 
     private func bmrDetail(_ b: GoalBasis) -> String {
         var parts = ["Mifflin–St Jeor"]
-        if let w = b.weightKg { parts.append("\(Fmt.trim(w)) kg") }
-        if let h = b.heightCm { parts.append("\(Fmt.whole(h)) cm") }
+        if let w = b.weightKg { parts.append(Fmt.bodyWeightShort(w, units)) }
+        if let h = b.heightCm { parts.append(Fmt.height(h, units)) }
         if let a = b.age { parts.append("\(Fmt.whole(a)) y") }
         if let s = b.sex { parts.append(s) }
         return parts.joined(separator: " · ")

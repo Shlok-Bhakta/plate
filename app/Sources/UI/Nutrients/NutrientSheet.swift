@@ -10,10 +10,11 @@ struct NutrientSheet: View {
     var day: String?
     var range: TrendRange
     @Environment(Store.self) private var store
+    @Environment(\.units) private var units
     @Environment(\.dismiss) private var dismiss
 
     private var info: NutrientInfo? { Nutrients.info(key) }
-    private var unit: String { info?.displayUnit ?? "" }
+    private var unit: String { info?.displayUnit(units) ?? "" }
     private var wireUnit: String { info?.unit ?? "g" }
     private var isLimit: Bool { store.goals?.isLimit(key) ?? false }
     private var showsBest: Bool {
@@ -33,7 +34,7 @@ struct NutrientSheet: View {
                     Text(day == nil ? "Last \(historyRange.rawValue) days" : "30 days to \(ChartDay.title(day!))")
                 } footer: {
                     if let avg = store.goals.flatMap({ TrendMath.average(key, over: data.summaries, goals: $0) }) {
-                        Text("Average \(nutrientAmount(avg.average, unit: wireUnit)) \(unit) (\(avg.percent)%) on \(avg.daysWithData) days with data. Days without data are left blank.")
+                        Text("Average \(nutrientAmount(avg.average, unit: wireUnit, units: units)) \(unit) (\(avg.percent)%) on \(avg.daysWithData) days with data. Days without data are left blank.")
                             .monospacedDigit()
                     }
                 }
@@ -85,7 +86,7 @@ struct NutrientSheet: View {
                 Text(caption).font(.subheadline).foregroundStyle(.secondary)
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(value.map { prefix + nutrientAmount($0, unit: wireUnit) } ?? Fmt.missing)
+                Text(value.map { prefix + nutrientAmount($0, unit: wireUnit, units: units) } ?? Fmt.missing)
                     .numberFont(34, .bold, relativeTo: .largeTitle)
                     .foregroundStyle(value == nil ? .tertiary : .primary)
                 Text(unit).font(.headline).foregroundStyle(.secondary)
@@ -99,11 +100,11 @@ struct NutrientSheet: View {
             if let target {
                 NutrientBar(fraction: fraction, isLimit: isLimit, fill: Palette.fill(key), height: 8)
                 HStack(spacing: 4) {
-                    Text("\(isLimit ? "Limit" : "Target") \(nutrientAmount(target, unit: wireUnit)) \(unit)")
+                    Text("\(isLimit ? "Limit" : "Target") \(nutrientAmount(target, unit: wireUnit, units: units)) \(unit)")
                     if partial { Text("· partial data") }
                     if over, let value {
                         Text("·")
-                        Text("\(nutrientAmount(value - target, unit: wireUnit)) over").foregroundStyle(Palette.overInk)
+                        Text("\(nutrientAmount(value - target, unit: wireUnit, units: units)) over").foregroundStyle(Palette.overInk)
                     }
                 }
                 .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
@@ -137,7 +138,7 @@ struct NutrientSheet: View {
                             Text("×\(s.entries)").font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
                         }
                         Spacer(minLength: 8)
-                        Text(TwoTone(nutrientAmount(s.amount, unit: wireUnit), " \(unit)"))
+                        Text(TwoTone(nutrientAmount(s.amount, unit: wireUnit, units: units), " \(unit)"))
                             .numberFont(17, relativeTo: .body)
                     }
                     HStack(spacing: 8) {
@@ -170,7 +171,7 @@ struct NutrientSheet: View {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.food.name).lineLimit(1)
-                        Text("\(nutrientAmount(item.food.nutrients[key], unit: wireUnit)) \(unit) per \(item.food.servingName) · \(nutrientAmount(item.per100kcal, unit: wireUnit)) per 100 kcal")
+                        Text("\(nutrientAmount(item.food.nutrients[key], unit: wireUnit, units: units)) \(unit) per \(item.food.servingName(units)) · \(nutrientAmount(item.per100kcal, unit: wireUnit, units: units)) per 100 kcal")
                             .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
                             .lineLimit(1).minimumScaleFactor(0.85)
                     }
@@ -194,16 +195,19 @@ struct NutrientHistoryChart: View {
     var key: String
     var data: TrendData
     var isLimit: Bool
+    @Environment(\.units) private var units
     @State private var selected: String?
 
     var body: some View {
-        let target = data.goals?.target(key)
+        let info = Nutrients.info(key)
+        // Water charts in the shown unit (fl oz or ml), so the axis ticks are round numbers in it.
+        let scale = info?.unit == "ml" ? units.water.fromMl(1) : 1
+        let target = data.goals?.target(key).map { $0 * scale }
         let points = data.summaries.compactMap { s -> (day: String, v: Double)? in
-            if key == "water" { return s.waterMl > 0 ? (s.day, s.waterMl) : nil }
+            if key == "water" { return s.waterMl > 0 ? (s.day, s.waterMl * scale) : nil }
             guard !s.isEmpty, (s.coverage[key] ?? 0) > 0 else { return nil }
             return (s.day, s.totals[key] ?? 0)
         }
-        let info = Nutrients.info(key)
         let top = max(target ?? 0, points.map(\.v).max() ?? 0, 0.001) * 1.15
         Chart {
             ForEach(points, id: \.day) { p in
@@ -217,7 +221,7 @@ struct NutrientHistoryChart: View {
             selectionRule(selected) { day in
                 ChartCallout(day: day) {
                     if let p = points.first(where: { $0.day == day }) {
-                        CalloutValue(value: nutrientAmount(p.v, unit: info?.unit ?? "g"), unit: info?.displayUnit ?? "")
+                        CalloutValue(value: nutrientAmount(p.v, unit: info?.unit ?? "g"), unit: info?.displayUnit(units) ?? "")
                         if let target { Text("\(Int(saturating: (p.v / target * 100).rounded()))% of \(isLimit ? "limit" : "target")").font(.caption).foregroundStyle(.secondary) }
                     } else {
                         Text("No data").font(.subheadline).foregroundStyle(.secondary)

@@ -105,6 +105,7 @@ struct CustomFoodForm: View {
     var onSaved: (Food) -> Void
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.units) private var units
 
     private let original: Food?
     @State private var name: String
@@ -116,8 +117,20 @@ struct CustomFoodForm: View {
     @State private var values: [String: String]
     @State private var portions: [EditablePortion]
     @State private var scanning = false
+    /// Weights are typed in the food unit the form opened with (oz or g); unchanged fields keep their
+    /// exact grams, so opening and saving a food never moves its weights.
+    @State private var weightUnit: FoodWeightUnit?
+    @State private var weightInput = MetricInput(nil, factor: 1)
+    private let originalGrams: Double?
 
-    struct EditablePortion: Identifiable { var id = UUID(); var label: String; var grams: String }
+    struct EditablePortion: Identifiable {
+        var id = UUID()
+        var label: String
+        /// The stored weight, nil for a new portion.
+        var grams: Double?
+        var text = ""
+        var input = MetricInput(nil, factor: 1)
+    }
 
     init(initialName: String = "", barcode: String? = nil, onSaved: @escaping (Food) -> Void) {
         self.init(food: nil, name: initialName, barcode: barcode, onSaved: onSaved)
@@ -136,10 +149,26 @@ struct CustomFoodForm: View {
         _barcode = State(initialValue: barcode ?? "")
         _servingAmount = State(initialValue: Fmt.trim(food?.serving.amount ?? 1))
         _servingUnit = State(initialValue: food?.serving.unit ?? "serving")
-        _servingGrams = State(initialValue: food?.servingGrams.map(Fmt.trim) ?? "")
+        _servingGrams = State(initialValue: "")
+        originalGrams = food?.servingGrams
         _values = State(initialValue: (food?.nutrients ?? [:]).mapValues(Fmt.trim))
-        _portions = State(initialValue: (food?.portions ?? []).map { EditablePortion(label: $0.label, grams: Fmt.trim($0.grams)) })
+        _portions = State(initialValue: (food?.portions ?? []).map { EditablePortion(label: $0.label, grams: $0.grams) })
     }
+
+    /// Fills the weight fields in the current food unit, once.
+    private func loadWeights() {
+        guard weightUnit == nil else { return }
+        let u = units.food
+        weightUnit = u
+        weightInput = MetricInput(grams: originalGrams, u)
+        servingGrams = weightInput.initialText
+        for i in portions.indices {
+            portions[i].input = MetricInput(grams: portions[i].grams, u)
+            portions[i].text = portions[i].input.initialText
+        }
+    }
+
+    private var weightSymbol: String { (weightUnit ?? units.food).symbol }
 
     private func num(_ s: String?) -> Double? {
         guard let s, !s.isEmpty else { return nil }
@@ -164,7 +193,7 @@ struct CustomFoodForm: View {
                     TextField("1", text: $servingAmount).keyboardType(.decimalPad).frame(width: 60)
                     TextField("unit, e.g. cup", text: $servingUnit)
                 }
-                unitField("Weight (optional)", text: $servingGrams, unit: "g")
+                unitField("Weight (optional)", text: $servingGrams, unit: weightSymbol)
             }
             Section("Calories & macros") {
                 ForEach(["kcal", "protein", "carbs", "fat", "fiber"], id: \.self) { key in
@@ -188,12 +217,12 @@ struct CustomFoodForm: View {
                 ForEach($portions) { $p in
                     HStack {
                         TextField("Label, e.g. 1 cup", text: $p.label)
-                        TextField("g", text: $p.grams).keyboardType(.decimalPad).multilineTextAlignment(.trailing).frame(width: 70)
-                        Text("g").foregroundStyle(.secondary)
+                        TextField(weightSymbol, text: $p.text).keyboardType(.decimalPad).multilineTextAlignment(.trailing).frame(width: 70)
+                        Text(weightSymbol).foregroundStyle(.secondary)
                     }
                 }
                 .onDelete { portions.remove(atOffsets: $0) }
-                Button { portions.append(EditablePortion(label: "", grams: "")) } label: {
+                Button { portions.append(EditablePortion(label: "", grams: nil)) } label: {
                     Label("Add portion", systemImage: "plus")
                 }
             } header: {
@@ -202,6 +231,7 @@ struct CustomFoodForm: View {
                 Text("Portions scale by weight, so they need the serving weight above.")
             }
         }
+        .onAppear(perform: loadWeights)
         .navigationTitle(original == nil ? "New food" : "Edit food")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -241,8 +271,12 @@ struct CustomFoodForm: View {
         food.brand = brand.isEmpty ? nil : brand
         food.barcode = barcode.isEmpty ? nil : barcode
         food.serving = Serving(amount: num(servingAmount) ?? 1, unit: servingUnit.isEmpty ? "serving" : servingUnit,
-                               grams: num(servingGrams))
-        food.portions = portions.compactMap { p in num(p.grams).map { Portion(label: p.label.isEmpty ? "\(Fmt.trim($0)) g" : p.label, grams: $0) } }
+                               grams: weightInput.metric(from: servingGrams).flatMap { $0 > 0 ? NutritionMath.round3($0) : nil })
+        food.portions = portions.compactMap { p in
+            guard let g = p.input.metric(from: p.text), g > 0 else { return nil }
+            let typed = p.text.trimmingCharacters(in: .whitespaces)
+            return Portion(label: p.label.isEmpty ? "\(typed) \(weightSymbol)" : p.label, grams: p.input.original == g ? g : NutritionMath.round3(g))
+        }
         food.nutrients = n
         food.source = original?.source ?? "custom"
         guard store.save(food: food) else {

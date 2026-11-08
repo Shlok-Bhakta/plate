@@ -84,10 +84,22 @@ extension Food {
         return servingName
     }
 
-    /// "1 medium · 118 g" for list sublines.
-    var servingSummary: String {
-        let base = serving.unit.first?.isNumber == true && serving.amount == 1 ? serving.unit : "\(Fmt.trim(serving.amount)) \(serving.unit)"
-        if let g = servingGrams, serving.unit != "g" { return "\(base) · \(Fmt.grams(g)) g" }
+    /// The serving's name in display units: "container", "2 slices", or "3.5 oz" for a "100 g" serving.
+    func servingName(_ u: Units) -> String { Fmt.measureLabel(servingName, grams: servingGrams, u) }
+
+    /// One serving for menus and the scanner, in display units: "container (6 oz)", "3.5 oz".
+    /// (`servingLabel` is the stored, metric form.)
+    func servingLabel(_ u: Units) -> String {
+        let name = servingName(u)
+        if let g = servingGrams, !Fmt.isWeightLabel(name) { return "\(name) (\(Fmt.foodWeight(g, u)))" }
+        return name
+    }
+
+    /// "1 medium · 4.2 oz" for list sublines.
+    func servingSummary(_ u: Units) -> String {
+        let raw = serving.unit.first?.isNumber == true && serving.amount == 1 ? serving.unit : "\(Fmt.trim(serving.amount)) \(serving.unit)"
+        let base = Fmt.measureLabel(raw, grams: servingGrams, u)
+        if let g = servingGrams, !Fmt.isWeightLabel(base) { return "\(base) · \(Fmt.foodWeight(g, u))" }
         return base
     }
 
@@ -96,23 +108,42 @@ extension Food {
     /// Servings for a weight, when the serving's weight is known.
     func servings(forGrams grams: Double) -> Double? { servingGrams.map { grams / $0 } }
 
-    /// Units the serving picker offers, in DESIGN 4.3 order: serving, portions, grams, ounces.
-    var amountUnits: [AmountUnit] {
+    /// Units the serving picker offers, in DESIGN 4.3 order: serving, portions, then the two weights with
+    /// the preferred one first (ounces, grams in US units).
+    func amountUnits(_ u: Units) -> [AmountUnit] {
         var out: [AmountUnit] = [.serving]
         if servingGrams != nil {
             out += portions.indices.filter { portions[$0].grams > 0 }.map { .portion($0) }
-            out += [.grams, .ounces]
+            out += u.food == .oz ? [.ounces, .grams] : [.grams, .ounces]
         }
         return out
     }
 
-    func unitLabel(_ unit: AmountUnit) -> String {
+    /// The unit menu's label: "container (6 oz)", "1 cup", "ounces".
+    func unitLabel(_ unit: AmountUnit, _ u: Units) -> String {
         switch unit {
-        case .serving: servingLabel
-        case .portion(let i): portions.indices.contains(i) ? portions[i].label : "portion"
+        case .serving: servingLabel(u)
+        case .portion: unitName(unit, u)
         case .grams: "grams"
         case .ounces: "ounces"
         }
+    }
+
+    /// A unit's name without its weight: "container", "1 cup", "3.5 oz" for a "100 g" portion.
+    func unitName(_ unit: AmountUnit, _ u: Units) -> String {
+        switch unit {
+        case .serving: servingName(u)
+        case .portion(let i): portions.indices.contains(i) ? Fmt.measureLabel(portions[i].label, grams: portions[i].grams, u) : "portion"
+        case .grams: "g"
+        case .ounces: "oz"
+        }
+    }
+
+    /// Where the serving picker starts: one serving, unless the serving is a bare weight in the other
+    /// system ("100 g" in US units), which starts at the same weight in the preferred unit (3.53 oz).
+    func defaultAmount(_ u: Units) -> (unit: AmountUnit, amount: Double) {
+        guard let g = servingGrams, Fmt.isWeightLabel(servingName), servingName(u) != servingName else { return (.serving, 1) }
+        return (u.food == .oz ? .ounces : .grams, u.food.fromGrams(g))
     }
 
     /// Grams in one of `unit`, or nil when unknown.
@@ -126,7 +157,7 @@ extension Food {
     }
 
     /// Whether `unit` can be converted to servings (grams, ounces and portions need the serving weight).
-    func offers(_ unit: AmountUnit) -> Bool { unit == .serving || amountUnits.contains(unit) }
+    func offers(_ unit: AmountUnit) -> Bool { unit == .serving || amountUnits(.metric).contains(unit) }
 
     /// The amount and unit to keep when the food no longer offers `unit` (its serving weight went away):
     /// one serving, so grams are never counted as servings.
@@ -186,13 +217,23 @@ extension Entry {
         return e
     }
 
-    /// "1.5 container · 255 g", "1 medium · 118 g", or "Quick add".
-    var detailLine: String {
+    /// "1.5 container · 9 oz", "1 medium · 4.2 oz", "8 fl oz" for water, in display units.
+    func detailLine(_ u: Units) -> String {
         var parts: [String] = []
+        var weightShown = false
         if var label = servingLabel, !label.isEmpty {
             if let r = label.range(of: #" \([\d.,]+ ?g\)$"#, options: .regularExpression) { label.removeSubrange(r) }
-            if label == "g" || label == "grams" {
-                if grams == nil { parts.append("\(Fmt.trim(servings)) g") }
+            if label == "grams" { label = "g" }
+            if let m = Fmt.measure(label) {
+                // A bare measure ("g", "100 g", "ml" for water): the line is just the total.
+                switch m.unit {
+                case "ml", "fl oz":
+                    parts.append(Fmt.volume(servings * m.amount * (m.unit == "ml" ? 1 : UnitFactor.mlPerFlOz), u))
+                default:
+                    let per = m.unit == "g" ? 1 : m.unit == "kg" ? 1000 : m.unit == "oz" ? UnitFactor.gPerOz : UnitFactor.kgPerLb * 1000
+                    parts.append(Fmt.foodWeight(grams.flatMap { $0 > 0 ? $0 : nil } ?? servings * m.amount * per, u))
+                }
+                weightShown = true
             } else if label.first?.isNumber == true {
                 parts.append(servings == 1 ? label : "\(Fmt.trim(servings)) × \(label)")
             } else {
@@ -201,7 +242,7 @@ extension Entry {
         } else if servings != 1 {
             parts.append("\(Fmt.trim(servings)) servings")
         }
-        if let grams, grams > 0 { parts.append("\(Fmt.grams(grams)) g") }
+        if !weightShown, let grams, grams > 0 { parts.append(Fmt.foodWeight(grams, u)) }
         if parts.isEmpty { return note ?? "" }
         return parts.joined(separator: " · ")
     }

@@ -7,6 +7,7 @@ import SwiftUI
 struct RecipeBuilderView: View {
     var onDone: (Food?) -> Void
     @Environment(Store.self) private var store
+    @Environment(\.units) private var units
     @Environment(Router.self) private var router
     @State private var draft: RecipeDraft
     @State private var picking = false
@@ -134,7 +135,7 @@ struct RecipeBuilderView: View {
             Text("Remove the unavailable ingredient\(missing.count == 1 ? "" : "s") to save.")
                 .foregroundStyle(Palette.overInk)
         } else if draft.ingredients.isEmpty {
-            Text("Add foods you've logged, anything from the USDA catalog, or a packaged product. Amounts can be servings, portions or grams.")
+            Text("Add foods you've logged, anything from the USDA catalog, or a packaged product. Amounts can be servings, portions or \(units.food.name).")
         } else if totals.isPartial {
             let names = totals.partial.compactMap { Nutrients.info($0) }
                 .sorted { a, b in (Nutrients.all.firstIndex(of: a) ?? 0) < (Nutrients.all.firstIndex(of: b) ?? 0) }
@@ -194,6 +195,7 @@ private struct IngredientRow: View {
     var ingredient: Ingredient
     var food: Food?
     var onTap: () -> Void
+    @Environment(\.units) private var units
 
     var body: some View {
         Button(action: onTap) {
@@ -201,7 +203,7 @@ private struct IngredientRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     if let food {
                         Text(food.name).foregroundStyle(.primary).lineLimit(1)
-                        Text(food.amountText(ingredient.unit, ingredient.amount))
+                        Text(food.amountText(ingredient.unit, ingredient.amount, units))
                             .font(.subheadline).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
                     } else {
                         Label("Unavailable food", systemImage: "exclamationmark.triangle.fill")
@@ -270,6 +272,7 @@ struct PerServingCard: View {
     var totals: RecipeMath.Totals
     var servings: Double
     var empty: Bool
+    @Environment(\.units) private var units
 
     var body: some View {
         let n = totals.perServing
@@ -279,7 +282,7 @@ struct PerServingCard: View {
                 Text("Per serving").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
                 Spacer()
                 if let g = totals.gramsPerServing {
-                    Text("\(Fmt.grams(g)) g each").font(.footnote).foregroundStyle(.secondary).monospacedDigit()
+                    Text("\(Fmt.foodWeight(g, units)) each").font(.footnote).foregroundStyle(.secondary).monospacedDigit()
                 }
             }
             HStack(alignment: .firstTextBaseline, spacing: 14) {
@@ -359,6 +362,7 @@ private struct IngredientAmountSheet: View {
 struct RecipeIngredientsCard: View {
     var recipe: Food
     @Environment(Store.self) private var store
+    @Environment(\.units) private var units
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -376,7 +380,7 @@ struct RecipeIngredientsCard: View {
                         Text(food?.name ?? "Unavailable food").lineLimit(1)
                             .foregroundStyle(food == nil ? .secondary : .primary)
                         if let food {
-                            Text(food.amountText(.serving, c.servings))
+                            Text(food.amountText(.serving, c.servings, units))
                                 .font(.subheadline).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
                         }
                     }

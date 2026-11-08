@@ -26,6 +26,7 @@ struct LibraryView: View {
     }
 
     @Environment(Store.self) private var store
+    @Environment(\.units) private var units
     @Environment(Router.self) private var router
     @AppStorage("librarySegment") private var segment = Segment.favorites
     @State private var query = ""
@@ -150,7 +151,7 @@ struct LibraryView: View {
     @ViewBuilder private func countFooter(_ list: [Food]) -> some View {
         switch segment {
         case .favorites: Text("Favorites also appear at the top of the Add sheet and in the Log button's long-press menu.")
-        case .recipes: Text("Nutrients are per serving. Log a recipe like any food, by servings or grams.")
+        case .recipes: Text("Nutrients are per serving. Log a recipe like any food, by servings or \(units.food.name).")
         case .foods: EmptyView()
         }
     }
@@ -214,7 +215,7 @@ struct LibraryView: View {
             return names.isEmpty ? serves : "\(serves) · \(names.joined(separator: ", "))"
         }
         if food.kind == .quick { return [food.brand, "Calories and macros only"].compactMap { $0 }.joined(separator: " · ") }
-        return [food.brand, food.servingSummary].compactMap { $0 }.joined(separator: " · ")
+        return [food.brand, food.servingSummary(units)].compactMap { $0 }.joined(separator: " · ")
     }
 
     // MARK: Actions

@@ -83,6 +83,7 @@ struct BarcodeScannerView: View {
     var onClose: (AddRoute?) -> Void
 
     @Environment(Store.self) private var store
+    @Environment(\.units) private var units
     @Namespace private var glass
     @State private var phase: Phase = .idle
     @State private var servings = 1.0
@@ -233,7 +234,7 @@ struct BarcodeScannerView: View {
                         Spacer()
                         if food.favorite { Image(systemName: "star.fill").foregroundStyle(Palette.accent) }
                     }
-                    Text("\(food.servingLabel) · \(Fmt.kcal(food.kcal)) kcal")
+                    Text("\(food.servingLabel(units)) · \(Fmt.kcal(food.kcal)) kcal")
                         .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
                 }
                 .contentShape(Rectangle())

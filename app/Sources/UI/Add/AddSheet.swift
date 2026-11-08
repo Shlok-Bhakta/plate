@@ -420,6 +420,7 @@ struct FoodResultRow: View {
     var actionLabel: String? = nil
     var onOpen: () -> Void
     var onLog: () -> Void
+    @Environment(\.units) private var units
 
     var body: some View {
         HStack(spacing: 8) {
@@ -432,7 +433,7 @@ struct FoodResultRow: View {
                             }
                             Text(food.name).font(.body).foregroundStyle(.primary).lineLimit(1)
                         }
-                        Text([food.brand, food.servingSummary].compactMap { $0 }.joined(separator: " · "))
+                        Text([food.brand, food.servingSummary(units)].compactMap { $0 }.joined(separator: " · "))
                             .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 8)

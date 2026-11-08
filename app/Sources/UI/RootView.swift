@@ -143,6 +143,7 @@ struct QuickLogBar: View {
     @Environment(Router.self) private var router
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
     @Environment(\.zoomNamespace) private var zoom
+    @Environment(\.units) private var units
     @State private var drops = 0
 
     private var expanded: Bool { placement != .inline }
@@ -193,8 +194,8 @@ struct QuickLogBar: View {
                 .accessibilityLabel("Scan barcode")
 
                 Menu {
-                    ForEach([150.0, 330, 500, 750], id: \.self) { ml in
-                        Button("\(Fmt.whole(ml)) ml") { Actions.water(ml, day: router.day) }
+                    ForEach(units.water.menu, id: \.self) { v in
+                        Button("\(Fmt.whole(v)) \(units.water.symbol)") { Actions.water(units.water.toMl(v), day: router.day) }
                     }
                 } label: {
                     Image(systemName: "drop.fill").font(.system(size: 17, weight: .medium))
@@ -202,10 +203,10 @@ struct QuickLogBar: View {
                         .frame(width: 36, height: 36).contentShape(Circle())
                 } primaryAction: {
                     drops += 1
-                    Actions.water(250, day: router.day)
+                    Actions.water(units.water.toMl(units.water.quickAdds[0]), day: router.day)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Add 250 milliliters of water")
+                .accessibilityLabel("Add \(Fmt.whole(units.water.quickAdds[0])) \(units.water.spoken) of water")
             }
         }
         .padding(.leading, 8)

@@ -13,8 +13,11 @@ struct FoodDetailView: View {
 
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.units) private var units
     @State private var unit: AmountUnit = .serving
     @State private var amount: Double = 1
+    /// Set once the starting amount is picked from the units (a "100 g" serving starts in ounces in US units).
+    @State private var started = false
     @State private var savedID: String?
     @State private var favoriteBounce = 0
     @State private var sheet: FoodSheet?
@@ -57,6 +60,12 @@ struct FoodDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) { addButton }
         .toolbar { toolbar }
+        .onAppear {
+            guard !started else { return }
+            started = true
+            (unit, amount) = current.defaultAmount(units)
+            debugStartUnit()
+        }
         .onChange(of: wasDeleted, initial: true) { _, gone in
             guard gone, !deletingSelf else { return }
             Haptics.warning()
@@ -105,14 +114,35 @@ struct FoodDetailView: View {
         }
     }
 
+    /// Debug: -PlateAmountUnit ounces | grams | portion<n> starts in that unit (weights at 1.5 servings).
+    private func debugStartUnit() {
+        guard let raw = UserDefaults.standard.string(forKey: "PlateAmountUnit") else { return }
+        let new: AmountUnit? = switch raw {
+        case "ounces": .ounces
+        case "grams": .grams
+        default: raw.hasPrefix("portion") ? Int(raw.dropFirst(7)).map { .portion($0) } : nil
+        }
+        guard let new, current.offers(new) else { return }
+        unit = new
+        amount = new == .grams || new == .ounces ? current.amount(servings: 1.5, in: new) : 1
+    }
+
+    /// The label's serving line in display units: "1 cup (8.6 oz)", "1.5 container (9 oz)", "9 oz".
+    /// A weight typed in the other unit shows the preferred one after it: "255 g (9 oz)".
     private var servingText: String {
-        let g = current.servingGrams.map { $0 * servings }
+        let weight = current.servingGrams.map { Fmt.foodWeight($0 * servings, units) }
         switch unit {
-        case .grams: return "\(Fmt.grams(amount)) g"
-        case .ounces: return "\(Fmt.trim(amount)) oz" + (g.map { " (\(Fmt.grams($0)) g)" } ?? "")
+        case .grams:
+            return "\(Fmt.grams(amount)) g" + (units.food == .oz ? weight.map { " (\($0))" } ?? "" : "")
+        case .ounces:
+            return "\(Fmt.foodInput(amount, .oz)) oz" + (units.food == .g ? weight.map { " (\($0))" } ?? "" : "")
         default:
-            let label = current.unitLabel(unit).replacingOccurrences(of: #" \([\d.,]+ ?g\)$"#, with: "", options: .regularExpression)
-            return "\(Fmt.servings(amount)) \(label)" + (g.map { " (\(Fmt.grams($0)) g)" } ?? "")
+            let name = current.unitName(unit, units)
+            if Fmt.isWeightLabel(name), let weight { return weight }
+            let main = name.first?.isNumber == true
+                ? (abs(amount - 1) < 0.001 ? name : "\(Fmt.servings(amount)) × \(name)")
+                : "\(Fmt.servings(amount)) \(name)"
+            return main + (weight.map { " (\($0))" } ?? "")
         }
     }
 
@@ -247,12 +277,24 @@ struct AmountCard: View {
     var food: Food
     @Binding var unit: AmountUnit
     @Binding var amount: Double
+    @Environment(\.units) private var units
     @State private var typing = false
     @State private var text = ""
+    /// The text the field opened with; committing it unchanged keeps the exact amount (no drift).
+    @State private var openedWith = ""
     @FocusState private var focused: Bool
 
     private var step: Double {
-        switch unit { case .grams: 5; case .ounces: 0.5; default: 0.25 }
+        switch unit { case .grams: FoodWeightUnit.g.step; case .ounces: FoodWeightUnit.oz.step; default: 0.25 }
+    }
+
+    /// The amount as shown: whole grams, ounces to 0.1, servings to 0.01.
+    private var shown: String {
+        switch unit {
+        case .grams: Fmt.whole(amount)
+        case .ounces: Fmt.foodInput(amount, .oz)
+        default: Fmt.trim(amount)
+        }
     }
 
     var body: some View {
@@ -287,12 +329,12 @@ struct AmountCard: View {
                 Text("Unit").font(.body)
                 Spacer()
                 Menu {
-                    ForEach(food.amountUnits, id: \.self) { u in
-                        Button(food.unitLabel(u)) { change(to: u) }
+                    ForEach(food.amountUnits(units), id: \.self) { u in
+                        Button(food.unitLabel(u, units)) { change(to: u) }
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(food.unitLabel(unit)).lineLimit(1)
+                        Text(food.unitLabel(unit, units)).lineLimit(1)
                         Image(systemName: "chevron.up.chevron.down").font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundStyle(Palette.accentInk)
@@ -300,7 +342,7 @@ struct AmountCard: View {
             }
         }
         .card()
-        .onChange(of: food.amountUnits, initial: true) { _, _ in
+        .onChange(of: food.amountUnits(units), initial: true) { _, _ in
             // The serving weight went away (edited here or elsewhere): grams can't be counted as servings.
             let n = food.normalized(amount: amount, unit: unit)
             if n.unit != unit { unit = n.unit; amount = n.amount }
@@ -320,10 +362,12 @@ struct AmountCard: View {
                         .onSubmit(commit)
                         .onChange(of: focused) { _, f in if !f { commit() } }
                 } else {
-                    Text(unit == .grams ? Fmt.whole(amount) : Fmt.trim(amount))
+                    Text(shown)
                         .contentTransition(.numericText(value: amount))
+                        .lineLimit(1)
                         .onTapGesture {
-                            text = Fmt.trim(amount)
+                            text = shown
+                            openedWith = shown
                             typing = true
                             focused = true
                         }
@@ -336,7 +380,7 @@ struct AmountCard: View {
         .sensoryFeedback(.selection, trigger: amount)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Amount")
-        .accessibilityValue("\(Fmt.trim(amount)) \(food.unitLabel(unit))")
+        .accessibilityValue("\(shown) \(food.unitLabel(unit, units))")
         .accessibilityAdjustableAction { dir in
             switch dir {
             case .increment: amount = min(maxAmount, amount + step)
@@ -362,7 +406,7 @@ struct AmountCard: View {
     private var maxAmount: Double { Self.limit(unit) }
 
     private func commit() {
-        if let v = Double(text.replacingOccurrences(of: ",", with: ".")), v > 0, v.isFinite {
+        if text != openedWith, let v = Fmt.parse(text), v > 0 {
             withAnimation(.snappy) { amount = min(v, maxAmount) }
         }
         typing = false
@@ -371,8 +415,10 @@ struct AmountCard: View {
     private func change(to new: AmountUnit) {
         guard new != unit else { return }
         let servings = food.servings(amount: amount, unit: unit)
+        // Exact, so switching units never changes the weight; the display rounds. Servings and portions
+        // round to 0.01 so the multiplier chips can match.
         var next = food.amount(servings: servings, in: new)
-        if new == .grams { next = next.rounded() } else { next = (next * 100).rounded() / 100 }
+        if new != .grams && new != .ounces { next = (next * 100).rounded() / 100 }
         withAnimation(.snappy) {
             unit = new
             amount = min(Self.limit(new), max(next, new == .grams ? 1 : 0.05))
@@ -386,6 +432,7 @@ struct NutritionLabel: View {
     var servingText: String
     var goals: Goals?
     var knownCount: Int
+    @Environment(\.units) private var units
     @State private var showAll = false
 
     var body: some View {
@@ -457,7 +504,9 @@ struct NutritionLabel: View {
         let name = labelName(key)
         return HStack(spacing: 4) {
             Text(name).fontWeight(indent ? .regular : .bold)
-            Text(value.map { "\(Fmt.amount($0, unit: info?.unit ?? "g")) \(info?.displayUnit ?? "")" } ?? Fmt.missing)
+            Text(value.map { v in
+                info?.unit == "ml" ? Fmt.volume(v, units) : "\(Fmt.amount(v, unit: info?.unit ?? "g")) \(info?.displayUnit ?? "")"
+            } ?? Fmt.missing)
                 .foregroundStyle(value == nil ? .tertiary : .primary)
             Spacer(minLength: 8)
             if value != nil, let pct { Text("\(pct)%").fontWeight(.bold) }

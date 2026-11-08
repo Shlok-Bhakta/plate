@@ -3,27 +3,19 @@
 import Charts
 import SwiftUI
 
-/// "↓ 0.3 kg/wk", never colored.
-func weightRateText(_ rate: Double?) -> String? {
-    guard let rate else { return nil }
-    let arrow = rate < -0.05 ? "↓" : (rate > 0.05 ? "↑" : "→")
-    return "\(arrow) \(String(format: "%.1f", abs(rate))) kg/wk"
-}
-
-func kgText(_ kg: Double) -> String { kg.formatted(.number.precision(.fractionLength(1))) }
-
 // MARK: - Weight
 
 struct WeightCard: View {
     var data: TrendData
+    @Environment(\.units) private var units
     var body: some View {
         let points = data.weightsInRange
         let latest = data.weights.last
         TrendCard(title: "Weight", subtitle: subtitle(points), link: data.weights.isEmpty ? nil : .detail(.weight)) {
             if let latest {
                 HStack(spacing: 8) {
-                    HeaderValue(kgText(latest.trend), " kg")
-                    if let rate = weightRateText(data.weeklyWeightRate) {
+                    HeaderValue(Fmt.bodyWeightValue(latest.trend, units), " \(units.weight.symbol)")
+                    if let rate = Fmt.weightRate(data.weeklyWeightRate, units) {
                         Text(rate).numberFont(15, .medium, relativeTo: .subheadline).foregroundStyle(.secondary)
                     }
                 }
@@ -38,20 +30,26 @@ struct WeightCard: View {
             return data.weights.isEmpty ? "From Apple Health" : "Trend weight, smoothed"
         }
         let change = last.trend - first.trend
-        let sign = change < -0.05 ? "−" : (change > 0.05 ? "+" : "±")
-        return "Trend \(sign)\(kgText(abs(change))) kg over \(data.range.rawValue) days · \(points.count) weigh-ins"
+        let shown = units.weight.fromKg(change)
+        let sign = shown < -0.05 ? "−" : (shown > 0.05 ? "+" : "±")
+        return "Trend \(sign)\(Fmt.bodyWeight(abs(change), units)) over \(data.range.rawValue) days · \(points.count) weigh-ins"
     }
 }
 
 struct WeightChart: View {
     var data: TrendData
     var height: CGFloat = 200
+    @Environment(\.units) private var units
     @State private var selected: String?
 
     var body: some View {
-        let points = data.weightsInRange
+        // Plotted in the shown unit (lb or kg) so the axis ticks are round numbers in it; `kg` holds that value.
+        let w = units.weight
+        let points = data.weightsInRange.map { (day: $0.day, kg: w.fromKg($0.kg), trend: w.fromKg($0.trend)) }
         let values = points.flatMap { [$0.kg, $0.trend] }
-        let lo = (values.min() ?? 70) - 1, hi = (values.max() ?? 74) + 1
+        // The data range ± 1 kg, or ± 2 lb.
+        let pad = w == .lb ? 2.0 : 1.0
+        let lo = (values.min() ?? w.fromKg(70)) - pad, hi = (values.max() ?? w.fromKg(74)) + pad
         Chart {
             ForEach(points, id: \.day) { p in
                 PointMark(x: .value("Day", ChartDay.mid(p.day)), y: .value("Weight", p.kg))
@@ -68,22 +66,25 @@ struct WeightChart: View {
                 ChartCallout(day: day) {
                     if let p = nearest(day, in: points) {
                         if p.day == day {
-                            CalloutValue(value: kgText(p.kg), unit: "kg")
+                            CalloutValue(value: shown(p.kg), unit: w.symbol)
                         } else {
                             Text("No weigh-in").font(.subheadline).foregroundStyle(.secondary)
                         }
-                        Text("Trend \(kgText(p.trend)) kg").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        Text("Trend \(shown(p.trend)) \(w.symbol)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     }
                 }
             }
         }
-        .trendAxes(data, y: lo...hi, yFormat: { kgText($0) })
+        .trendAxes(data, y: lo...hi, yFormat: { shown($0) })
         .daySelection($selected, in: data)
         .frame(height: height)
         .chartEmpty(points.count < 3, data.weights.isEmpty ? "Weight syncs from Health on the server" : "Weigh in a few more times to see a trend")
         .accessibilityLabel("Weight chart")
-        .accessibilityValue(points.last.map { "Trend weight \(kgText($0.trend)) kilograms" } ?? "No weigh-ins")
+        .accessibilityValue(points.last.map { "Trend weight \(shown($0.trend)) \(w == .lb ? "pounds" : "kilograms")" } ?? "No weigh-ins")
     }
+
+    /// A value already in the shown unit, to 0.1.
+    private func shown(_ v: Double) -> String { v.formatted(.number.precision(.fractionLength(1))) }
 
     /// The weigh-in on `day`, or the latest one before it (for the trend value on days without one).
     private func nearest(_ day: String, in points: [(day: String, kg: Double, trend: Double)]) -> (day: String, kg: Double, trend: Double)? {

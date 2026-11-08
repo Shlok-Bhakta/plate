@@ -5,7 +5,10 @@
 //   -PlateScreen <name>       open a screen at launch: add, quickadd, create, food, scanner, entry,
 //                             settings, nutrients, trends, library, search
 //   -PlateQuery <text>        prefill the Add sheet search
+//   -PlateFood <id>           the food -PlateScreen food opens (e.g. demo-yogurt)
+//   -PlateAmountUnit <unit>   Food detail starts in: ounces, grams or portion0, portion1, …
 //   -PlateClock HH:mm         pretend it's this time today in America/Chicago
+//   -PlateUnits us|metric     save that unit system (Settings → Units) before the first screen draws
 //   -PlateDaysAgo <n>         select the day n days before today in Today
 //   -PlateScrollTo <section>  scroll Today to breakfast, lunch, dinner, snack, water, nutrients or health
 //   -PlateConnection <state>  force the sync pill: offline, syncing, auth
@@ -23,7 +26,7 @@
 //   Library (wave 2): -PlateScreen recipes | foods | recipe (edit a recipe) | newrecipe | picker
 //                     (ingredient picker) | ingredient (amount editor) | recipedetail;
 //                     -PlateSegment favorites|foods|recipes; -PlateLibraryQuery <text>
-//   Settings (wave 2): -PlateScreen goals | basis | about | health (scroll) | micros | mealsplit | limits |
+//   Settings (wave 2): -PlateScreen goals | basis | units | about | health (scroll) | micros | mealsplit | limits |
 //                     healthlog (Apple Health activity);
 //                     -PlateGoalEdit <key> opens a goal's inline editor;
 //                     -PlateHealth syncing|retry|none shows another Apple Health state in demo mode
@@ -77,6 +80,7 @@ struct PlateApp: App {
 
     init() {
         DebugLaunch.applyClock()
+        DebugLaunch.applyUnits()
     }
 
     var body: some Scene {
@@ -85,6 +89,7 @@ struct PlateApp: App {
                 .environment(Store.shared)
                 .environment(Router.shared)
                 .environment(Toasts.shared)
+                .modifier(UnitsProvider())
                 .tint(Palette.accentInk)
                 .task { DebugLaunch.apply() }
         }
@@ -104,6 +109,12 @@ enum DebugLaunch {
         let start = Days.calendar.startOfDay(for: launch)
         let pretend = start.addingTimeInterval(Double(parts[0] * 3600 + parts[1] * 60))
         Days.now = { pretend.addingTimeInterval(Date().timeIntervalSince(launch)) }
+    }
+
+    /// -PlateUnits us|metric: sets all four units, as the US / Metric switch does.
+    nonisolated static func applyUnits() {
+        guard let raw = UserDefaults.standard.string(forKey: "PlateUnits"), let system = UnitSystem(rawValue: raw) else { return }
+        Units(system).save()
     }
 
     static func apply() {
@@ -130,12 +141,12 @@ enum DebugLaunch {
         case "quickadd": router.openAdd(start: .quickAdd)
         case "create": router.openAdd(start: .create)
         case "food":
-            let id = store.favorites.first?.id ?? store.foodList.first?.id ?? ""
+            let id = defaults.string(forKey: "PlateFood") ?? store.favorites.first?.id ?? store.foodList.first?.id ?? ""
             router.openAdd(start: .food(id))
         case "scanner": router.openAdd(start: .scanner)
         case "entry":
             if let e = store.summary(for: router.day).entries(.breakfast).first { router.editing = EntryRef(id: e.id) }
-        case "settings", "goals", "basis", "about", "health", "healthlog", "micros", "mealsplit", "limits":
+        case "settings", "goals", "basis", "units", "about", "health", "healthlog", "micros", "mealsplit", "limits":
             router.todayPath = [.settings]
         case "nutrients": router.todayPath = [.nutrients(day: router.day)]
         case "trends": router.tab = .trends

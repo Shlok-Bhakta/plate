@@ -5,36 +5,41 @@ struct WaterCard: View {
     var day: String
     var ml: Double
     var goalMl: Double
+    @Environment(\.units) private var units
     @State private var drops: [UUID] = []
 
     var body: some View {
+        let progress = Fmt.waterProgress(ml, goal: goalMl, units)
+        let quick = units.water.quickAdds
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Water").font(.headline)
                 Spacer()
-                Text(TwoTone(Fmt.liters(ml), " / \(Fmt.liters(goalMl, decimals: 1)) L"))
+                Text(TwoTone(progress.value, progress.rest))
                     .numberFont(17, .semibold, relativeTo: .headline)
                     .contentTransition(.numericText(value: ml))
             }
             HStack(spacing: 10) {
                 CapsuleBar(fraction: ml / max(goalMl, 1), height: 10, fill: Palette.water)
                     .animation(Motion.log, value: ml)
-                waterButton(250)
+                waterButton(quick[0])
                     .overlay(alignment: .top) {
                         ZStack { ForEach(drops, id: \.self) { _ in FloatingDrop() } }.allowsHitTesting(false)
                     }
-                waterButton(500)
+                waterButton(quick[1])
             }
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Water, \(Fmt.liters(ml)) of \(Fmt.liters(goalMl, decimals: 1)) liters")
+        .accessibilityLabel(units.water == .ml ? "Water, \(Fmt.liters(ml)) of \(Fmt.liters(goalMl, decimals: 1)) liters"
+                            : "Water, \(progress.value) of \(Fmt.volumeValue(goalMl, units)) fluid ounces")
     }
 
+    /// `amount` is in the shown unit (fl oz or ml); the entry gets its exact ml.
     private func waterButton(_ amount: Double) -> some View {
         Menu {
-            ForEach([150.0, 330, 500, 750], id: \.self) { v in
-                Button("\(Fmt.whole(v)) ml") { add(v) }
+            ForEach(units.water.menu, id: \.self) { v in
+                Button("\(Fmt.whole(v)) \(units.water.symbol)") { add(v) }
             }
         } label: {
             Text("+\(Fmt.whole(amount))")
@@ -48,7 +53,7 @@ struct WaterCard: View {
         .buttonBorderShape(.capsule)
         .controlSize(.small)
         .tint(Palette.water)
-        .accessibilityLabel("Add \(Fmt.whole(amount)) milliliters")
+        .accessibilityLabel("Add \(Fmt.whole(amount)) \(units.water.spoken)")
     }
 
     private func add(_ amount: Double) {
@@ -58,7 +63,7 @@ struct WaterCard: View {
             try? await Task.sleep(for: .milliseconds(700))
             drops.removeAll { $0 == id }
         }
-        withAnimation(Motion.log) { Actions.water(amount, day: day) }
+        withAnimation(Motion.log) { Actions.water(units.water.toMl(amount), day: day) }
     }
 }
 
@@ -135,14 +140,15 @@ struct HealthTiles: View {
     var day: String
     @Environment(Store.self) private var store
     @Environment(Router.self) private var router
+    @Environment(\.units) private var units
 
     var body: some View {
         let h = store.healthDay(day)
         let weight = day == Days.today ? store.latestWeight?.kg : h?.weightKg
         HStack(spacing: 12) {
             tile("weight") {
-                StatTile(label: "Weight", value: weight.map { $0.formatted(.number.precision(.fractionLength(1))) } ?? Fmt.missing,
-                         unit: "kg", detail: rateText)
+                StatTile(label: "Weight", value: weight.map { Fmt.bodyWeightValue($0, units) } ?? Fmt.missing,
+                         unit: units.weight.symbol, detail: Fmt.weightRate(store.weeklyWeightRate, units))
             }
             tile("active") {
                 StatTile(label: "Active", value: h?.activeKcal.map(Fmt.whole) ?? Fmt.missing, unit: "kcal")
@@ -152,12 +158,6 @@ struct HealthTiles: View {
             }
         }
         .dayShifted()
-    }
-
-    private var rateText: String? {
-        guard let r = store.weeklyWeightRate else { return nil }
-        let arrow = r < -0.05 ? "↓" : (r > 0.05 ? "↑" : "→")
-        return "\(arrow) \(String(format: "%.1f", abs(r))) kg/wk"
     }
 
     private func tile<C: View>(_ focus: String, @ViewBuilder _ content: () -> C) -> some View {

@@ -8,6 +8,7 @@ struct NutrientsView: View {
     enum Source: Hashable { case day(String), entry(Entry) }
     var source: Source
     @Environment(Store.self) private var store
+    @Environment(\.units) private var units
     @State private var pick: NutrientPick?
 
     init(day: String) { source = .day(day) }
@@ -102,7 +103,7 @@ struct NutrientsView: View {
     private var subtitle: String {
         switch source {
         case .day(let d): Days.title(d)
-        case .entry(let e): e.detailLine
+        case .entry(let e): e.detailLine(units)
         }
     }
 
@@ -173,6 +174,7 @@ private struct DaySummaryHeader: View {
 /// DESIGN 4.7 row: name, a 120 pt bar with the 100% tick, and the percent; amounts on line 2.
 struct NutrientDetailRow: View {
     var status: NutrientStatus
+    @Environment(\.units) private var units
 
     var body: some View {
         let info = Nutrients.info(status.key)
@@ -221,26 +223,26 @@ struct NutrientDetailRow: View {
         }
     }
 
-    private var unit: String { Nutrients.info(status.key)?.displayUnit ?? "" }
+    private var unit: String { Nutrients.info(status.key)?.displayUnit(units) ?? "" }
     private var wireUnit: String { Nutrients.info(status.key)?.unit ?? "g" }
 
     private var amountText: String {
         guard let a = status.amount else { return Fmt.missing }
-        return (status.isPartial ? "≥ " : "") + "\(nutrientAmount(a, unit: wireUnit)) \(unit)"
+        return (status.isPartial ? "≥ " : "") + "\(nutrientAmount(a, unit: wireUnit, units: units)) \(unit)"
     }
 
     private var detailLine: some View {
         HStack(spacing: 4) {
             if let target = status.target {
-                let amount = status.amount.map { (status.isPartial ? "≥ " : "") + nutrientAmount($0, unit: wireUnit) } ?? Fmt.missing
-                Text("\(amount) / \(nutrientAmount(target, unit: wireUnit)) \(unit)\(status.isLimit ? " limit" : "")")
+                let amount = status.amount.map { (status.isPartial ? "≥ " : "") + nutrientAmount($0, unit: wireUnit, units: units) } ?? Fmt.missing
+                Text("\(amount) / \(nutrientAmount(target, unit: wireUnit, units: units)) \(unit)\(status.isLimit ? " limit" : "")")
             }
             if status.isPartial {
                 Text(status.target == nil ? "partial data" : "· partial data")
             }
             if let excess = status.excess {
                 Text("·")
-                Text("\(nutrientAmount(excess, unit: wireUnit)) over").foregroundStyle(Palette.overInk)
+                Text("\(nutrientAmount(excess, unit: wireUnit, units: units)) over").foregroundStyle(Palette.overInk)
             }
         }
         .font(.subheadline)
@@ -253,8 +255,8 @@ struct NutrientDetailRow: View {
     private var accessibility: String {
         let name = Nutrients.info(status.key)?.name ?? status.key
         guard let a = status.amount else { return "\(name), no data" }
-        var parts = ["\(name), \(status.isPartial ? "at least " : "")\(nutrientAmount(a, unit: wireUnit)) \(unit)"]
-        if let t = status.target { parts.append("of \(nutrientAmount(t, unit: wireUnit)) \(status.isLimit ? "limit" : "target")") }
+        var parts = ["\(name), \(status.isPartial ? "at least " : "")\(nutrientAmount(a, unit: wireUnit, units: units)) \(unit)"]
+        if let t = status.target { parts.append("of \(nutrientAmount(t, unit: wireUnit, units: units)) \(status.isLimit ? "limit" : "target")") }
         if let p = status.percent { parts.append("\(p) percent") }
         if status.isOver { parts.append("over the limit") }
         if status.isPartial { parts.append("partial data") }

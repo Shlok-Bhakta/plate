@@ -1,6 +1,6 @@
 // Logic tests for the pure Core sources (compiled with Sources/Core/*.swift as main.swift by ios-test.sh):
 // serving scaling, nutrient sums, last-writer-wins merging of sync payloads, outbox persistence,
-// lenient decoding, day keys and the demo fixture.
+// lenient decoding, day keys, display units and the demo fixture.
 import Foundation
 
 var failures = 0
@@ -19,14 +19,14 @@ check(yogurt.servingLabel == "container (170 g)", "serving label: \(yogurt.servi
 let e1 = yogurt.entry(servings: 1.5, meal: .breakfast, day: "2026-11-08")
 check(near(e1.kcal, 135) && near(e1.nutrients["protein"], 27) && near(e1.grams, 255), "1.5 servings scale kcal, protein and grams")
 check(e1.nutrients["fat"] == nil, "unknown stays unknown when scaling")
-check(e1.detailLine == "1.5 container · 255 g", "detail line: \(e1.detailLine)")
+check(e1.detailLine(.metric) == "1.5 container · 255 g", "detail line: \(e1.detailLine(.metric))")
 check(near(yogurt.servings(amount: 340, unit: .grams), 2), "grams → servings")
 check(near(yogurt.servings(amount: 1, unit: .portion(0)), 245.0 / 170), "portion → servings by weight")
 check(near(yogurt.amount(servings: 2, in: .grams), 340), "unit change keeps grams")
 check(near(yogurt.amount(servings: 1, in: .ounces), 170 / 28.349523125), "ounces")
-check(yogurt.amountUnits == [.serving, .portion(0), .grams, .ounces], "unit menu order")
+check(yogurt.amountUnits(.metric) == [.serving, .portion(0), .grams, .ounces], "unit menu order")
 let noWeight = Food(id: "n", name: "Mystery", nutrients: ["kcal": 100])
-check(noWeight.amountUnits == [.serving], "no gram weight: servings only")
+check(noWeight.amountUnits(.us) == [.serving], "no gram weight: servings only")
 check(near(noWeight.servings(amount: 50, unit: .grams), 1) && near(noWeight.servings(amount: 3, unit: .ounces), 1),
       "no weight: grams and ounces fall back to one serving, never counted as servings")
 check(near(noWeight.servings(amount: 2, unit: .portion(0)), 1), "no weight: a portion falls back to one serving")
@@ -464,6 +464,120 @@ let best = TrendMath.bestSources([Food(id: "a", name: "Salmon", nutrients: ["kca
                                   Food(id: "c", name: "Tea", nutrients: ["kcal": 2, "vit_d": 1]),
                                   Food(id: "d", name: "Rice", nutrients: ["kcal": 205])], key: "vit_d")
 check(best.map(\.food.name) == ["Salmon", "Milk"] && near(best[0].per100kcal, 17.0 / 2.8), "best sources per 100 kcal skip near-zero kcal foods")
+
+// MARK: Display units
+
+// Conversions use the exact factors.
+check(UnitFactor.kgPerLb == 0.45359237 && UnitFactor.gPerOz == 28.349523125 && UnitFactor.mlPerFlOz == 29.5735295625, "exact factors")
+check(near(BodyWeightUnit.lb.fromKg(116), 255.736224, 0.000001) && near(BodyWeightUnit.lb.toKg(1), 0.45359237, 1e-12), "kg ↔ lb")
+check(near(FoodWeightUnit.oz.fromGrams(255), 8.99486, 0.000001) && near(FoodWeightUnit.oz.toGrams(8), 226.796185, 1e-9), "g ↔ oz")
+check(near(VolumeUnit.flOz.toMl(8), 236.5882365, 1e-9) && near(VolumeUnit.flOz.fromMl(3000), 101.442, 0.001), "ml ↔ fl oz")
+check(BodyWeightUnit.kg.fromKg(72.1) == 72.1 && FoodWeightUnit.g.toGrams(255) == 255 && VolumeUnit.ml.toMl(250) == 250, "metric is identity")
+check(abs(FoodWeightUnit.oz.fromGrams(FoodWeightUnit.oz.toGrams(8)) - 8) < 1e-12, "oz round trip is exact")
+
+// Formatting and rounding.
+check(Fmt.foodWeight(255, .us) == "9 oz" && Fmt.foodWeight(245, .us) == "8.6 oz" && Fmt.foodWeight(255, .metric) == "255 g",
+      "entry weights: \(Fmt.foodWeight(255, .us)), \(Fmt.foodWeight(245, .us))")
+check(Fmt.foodWeight(340, .us) == "12 oz" && Fmt.foodWeight(283.5, .us) == "10 oz" && Fmt.foodWeight(14, .us) == "0.5 oz",
+      "oz: whole from 10, 0.1 below: \(Fmt.foodWeight(283.5, .us)) \(Fmt.foodWeight(14, .us))")
+check(Fmt.foodWeight(1, .us) == "0.04 oz" && Fmt.foodWeight(0, .us) == "0 oz" && Fmt.foodWeight(9.5, .metric) == "9.5 g",
+      "a sliver of an ounce keeps two decimals: \(Fmt.foodWeight(1, .us))")
+check(Fmt.bodyWeight(116, .us) == "255.7 lb" && Fmt.bodyWeight(72.1, .metric) == "72.1 kg" && Fmt.bodyWeightValue(116, .metric) == "116.0",
+      "body weight to 0.1: \(Fmt.bodyWeight(116, .us))")
+check(Fmt.bodyWeightShort(116, .us) == "256 lb" && Fmt.bodyWeightShort(116, .metric) == "116 kg" && Fmt.bodyWeightShort(115.8, .metric) == "115.8 kg",
+      "basis weight: \(Fmt.bodyWeightShort(116, .us))")
+check(Fmt.weightRate(-0.3, .metric) == "↓ 0.3 kg/wk" && Fmt.weightRate(-0.3, .us) == "↓ 0.7 lb/wk" && Fmt.weightRate(0.01, .us) == "→ 0.0 lb/wk"
+      && Fmt.weightRate(nil, .us) == nil, "weekly rate: \(Fmt.weightRate(-0.3, .us) ?? "nil")")
+check(Fmt.perBodyWeight(1.8, .us) == "0.8 g per lb" && Fmt.perBodyWeight(2.0, .us) == "0.9 g per lb" && Fmt.perBodyWeight(1.8, .metric) == "1.8 g per kg",
+      "protein per body weight")
+check(Fmt.volume(236.5882365, .us) == "8 fl oz" && Fmt.volume(250, .metric) == "250 ml" && Fmt.volume(500, .us) == "17 fl oz", "fl oz whole")
+check(Fmt.waterProgress(1250, goal: 3000, .metric) == ("1.25", " / 3.0 L") && Fmt.waterProgress(1250, goal: 3000, .us) == ("42", " / 101 fl oz"),
+      "water card: \(Fmt.waterProgress(1250, goal: 3000, .us))")
+check(Fmt.waterGoal(3000, .us) == "101 fl oz" && Fmt.waterGoal(3000, .metric) == "3.0 L", "water goal")
+check(Fmt.height(185, .us) == "6′1″" && Fmt.height(185, .metric) == "185 cm" && Fmt.height(182.6, .us) == "6′0″" && Fmt.height(152.4, .us) == "5′0″",
+      "height: \(Fmt.height(185, .us)) \(Fmt.height(182.6, .us))")
+
+// Labels that are only a measure follow the units; everything else stays.
+check(Fmt.measureLabel("100 g", .us) == "3.5 oz" && Fmt.measureLabel("100 g", .metric) == "100 g" && Fmt.measureLabel("1 cup", .us) == "1 cup",
+      "measure labels: \(Fmt.measureLabel("100 g", .us))")
+check(Fmt.measureLabel("4 oz", grams: 113, .metric) == "113 g" && Fmt.measureLabel("4 oz", .us) == "4 oz" && Fmt.measureLabel("1 lb", .us) == "1 lb",
+      "an imperial label in metric uses the known grams")
+check(Fmt.measureLabel("240 ml", .us) == "8.1 fl oz" && Fmt.measureLabel("12 fl oz", .metric) == "355 ml" && Fmt.isWeightLabel("g") && !Fmt.isWeightLabel("240 ml"),
+      "volume labels: \(Fmt.measureLabel("240 ml", .us))")
+
+// Foods and entries in display units; the stored label stays metric.
+check(yogurt.servingLabel == "container (170 g)" && yogurt.servingLabel(.us) == "container (6 oz)" && yogurt.servingLabel(.metric) == "container (170 g)",
+      "display serving label: \(yogurt.servingLabel(.us))")
+check(e1.detailLine(.us) == "1.5 container · 9 oz", "US detail line: \(e1.detailLine(.us))")
+check(yogurt.servingSummary(.us) == "1 container · 6 oz" && yogurt.servingSummary(.metric) == "1 container · 170 g", "summary: \(yogurt.servingSummary(.us))")
+check(yogurt.amountUnits(.us) == [.serving, .portion(0), .ounces, .grams], "US unit menu puts ounces first")
+check(yogurt.unitLabel(.portion(0), .us) == "1 cup" && yogurt.defaultAmount(.us) == (.serving, 1), "a named serving starts at one serving")
+let per100 = Food(id: "r", name: "Rice", serving: Serving(amount: 100, unit: "g", grams: 100), nutrients: ["kcal": 130])
+check(per100.servingLabel(.us) == "3.5 oz" && per100.servingLabel(.metric) == "100 g" && per100.servingSummary(.us) == "3.5 oz", "a 100 g serving")
+let start = per100.defaultAmount(.us)
+check(start.unit == .ounces && near(start.amount, 100 / 28.349523125, 1e-9) && near(per100.servings(amount: start.amount, unit: start.unit), 1, 1e-12)
+      && per100.defaultAmount(.metric) == (.serving, 1), "a bare-gram serving starts in ounces in US units, at exactly one serving")
+let byGrams = Entry(day: "2026-11-08", meal: .lunch, name: "Rice", servings: 2.55, servingLabel: "100 g", grams: 255, nutrients: [:])
+check(byGrams.detailLine(.metric) == "255 g" && byGrams.detailLine(.us) == "9 oz", "a bare-gram label reads as the total: \(byGrams.detailLine(.us))")
+let waterEntry = Entry(day: "2026-11-08", meal: .lunch, name: "Water", servings: 236.588, servingLabel: "ml", nutrients: ["water": 236.588])
+check(waterEntry.detailLine(.us) == "8 fl oz" && waterEntry.detailLine(.metric) == "237 ml", "water entries: \(waterEntry.detailLine(.us))")
+let loose = Entry(day: "2026-11-08", meal: .lunch, name: "Salsa", servingLabel: "g", grams: nil, nutrients: [:])
+check(loose.detailLine(.us) == "0.04 oz" && loose.detailLine(.metric) == "1 g", "grams without a weight: servings are grams")
+
+// Round trips: 8 oz entered is 8 oz shown, through storage at three decimals.
+var drift = 0
+for tenths in stride(from: 1, through: 1000, by: 1) {
+    let oz = Double(tenths) / 10
+    let stored = NutritionMath.round3(FoodWeightUnit.oz.toGrams(oz))
+    let shownBack = Fmt.foodInput(FoodWeightUnit.oz.fromGrams(stored), .oz)
+    if shownBack != Fmt.foodInput(oz, .oz) { drift += 1 }
+}
+check(drift == 0, "0.1 to 100 oz survive grams at 3 decimals: \(drift) drifted")
+let eightOz = yogurt.servings(amount: 8, unit: .ounces)
+let logged8 = yogurt.entry(servings: eightOz, meal: .lunch, day: "2026-11-08")
+check(Fmt.foodWeight(logged8.grams ?? 0, .us) == "8 oz" && near(yogurt.amount(servings: logged8.servings, in: .ounces), 8, 0.001),
+      "8 oz logged reads 8 oz: \(Fmt.foodWeight(logged8.grams ?? 0, .us))")
+var flDrift = 0
+for floz in 1...200 {
+    let ml = NutritionMath.round3(VolumeUnit.flOz.toMl(Double(floz)))
+    if Fmt.volumeValue(ml, .us) != "\(floz)" { flDrift += 1 }
+}
+check(flDrift == 0, "1 to 200 fl oz survive ml at 3 decimals")
+
+// Typed input: unchanged text keeps the exact metric value; edited text converts exactly.
+let field = MetricInput(grams: 170, .oz)
+check(field.initialText == "6" && field.metric(from: "6") == 170, "unchanged field keeps 170 g, not \(FoodWeightUnit.oz.toGrams(6))")
+check(near(field.metric(from: "8"), 226.796185, 1e-9) && near(field.metric(from: "8,5"), 240.970946, 1e-6) && field.metric(from: "") == nil
+      && field.metric(from: "x") == nil, "edited field converts")
+check(MetricInput(grams: 245, .oz).initialText == "8.64" && MetricInput(grams: 170, .g).initialText == "170"
+      && MetricInput(grams: nil, .oz).initialText == "" && MetricInput(grams: nil, .oz).metric(from: "") == nil, "initial text")
+let waterField = MetricInput(ml: 3000, .flOz)
+check(waterField.initialText == "101.44" && waterField.metric(from: "101.44") == 3000 && near(waterField.metric(from: "100"), 2957.35295625, 1e-6),
+      "water goal field: \(waterField.initialText)")
+check(Fmt.decimal(8.995, decimals: 1) == "9" && Fmt.decimal(8.64, decimals: 2) == "8.64" && Fmt.parse(" 8,5 ") == 8.5 && Fmt.parse("-1") == nil,
+      "decimal and parse")
+
+// Defaults per locale, storage and keys.
+check(Units.defaults(for: .us) == .us && Units.defaults(for: .metric) == .metric, "US and metric locales")
+check(Units.defaults(for: .uk) == Units(weight: .lb, food: .g, water: .ml, height: .ftIn), "UK: pounds and feet for people, grams and ml for food")
+check(Units.defaults(for: Locale(identifier: "en_US").measurementSystem) == .us
+      && Units.defaults(for: Locale(identifier: "de_DE").measurementSystem) == .metric
+      && Units.defaults(for: Locale(identifier: "en_GB").measurementSystem).food == .g, "locales resolve")
+check(Units.us.system == .us && Units.metric.system == .metric && Units(weight: .kg, food: .oz, water: .ml, height: .cm).system == nil
+      && Units(.us) == .us, "system of a mix is nil")
+let saved = Units(weight: .lb, food: .g, water: .flOz, height: .cm).stored
+check(Units.load({ saved[$0] }, fallback: .metric) == Units(weight: .lb, food: .g, water: .flOz, height: .cm), "stored units load back")
+check(Units.load({ _ in nil }, fallback: .us) == .us && Units.load({ $0 == Units.Key.food ? "stone" : nil }, fallback: .metric) == .metric,
+      "missing or unknown values fall back to the locale")
+let healthKeys: Set<String> = ["sent", "lastSync", "requested", "lastDailySync"]
+check(Set(Units.Key.all).count == 4 && Units.Key.all.allSatisfy { !healthKeys.contains($0) && !$0.hasPrefix("anchor.") && $0.hasPrefix("units.") },
+      "unit keys never collide with the health sync's keys")
+let suite = "plate.units.test.\(UUID().uuidString)"
+if let d = UserDefaults(suiteName: suite) {
+    Units.us.save(to: d)
+    check(Units.load({ d.string(forKey: $0) }, fallback: .metric) == .us, "save and load through UserDefaults")
+    d.removePersistentDomain(forName: suite)
+}
 
 // MARK: Demo fixture
 

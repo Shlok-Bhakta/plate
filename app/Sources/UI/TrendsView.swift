@@ -132,6 +132,7 @@ struct TrendDetailView: View {
     @Binding var rangeRaw: Int
     @Binding var activity: ActivityMode
     @Environment(Store.self) private var store
+    @Environment(\.units) private var units
 
     private var range: TrendRange { TrendRange(rawValue: rangeRaw) ?? .week }
 
@@ -205,7 +206,7 @@ struct TrendDetailView: View {
             let s = TrendMath.macroSplit(data.summaries)
             return avgText("P \(Int(saturating: (s.protein * 100).rounded())) · C \(Int(saturating: (s.carbs * 100).rounded())) · F \(Int(saturating: (s.fat * 100).rounded()))", " %", prefix: "")
         case .weight:
-            return avgText(data.weights.last.map { kgText($0.trend) } ?? Fmt.missing, " kg", prefix: "trend ")
+            return avgText(data.weights.last.map { Fmt.bodyWeightValue($0.trend, units) } ?? Fmt.missing, " \(units.weight.symbol)", prefix: "trend ")
         case .activity:
             let h = data.healthInRange
             return activity == .energy
@@ -237,7 +238,7 @@ struct TrendDetailView: View {
                 .joined(separator: "  ")
         case .weight:
             guard let p = data.weights.first(where: { $0.day == day }) else { return nil }
-            return "\(kgText(p.kg)) kg"
+            return Fmt.bodyWeight(p.kg, units)
         case .activity:
             guard let h = data.health[day], h.activeKcal != nil || h.steps != nil else { return nil }
             return "\(h.activeKcal.map(Fmt.whole) ?? Fmt.missing) kcal · \(h.steps.map(Fmt.whole) ?? Fmt.missing)"

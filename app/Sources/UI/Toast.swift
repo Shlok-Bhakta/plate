@@ -135,10 +135,11 @@ enum Actions {
         finishLog([store.logQuick(name: name, nutrients: nutrients, meal: meal, day: day)])
     }
 
+    /// `ml` is exact: 8 fl oz logs 236.588 ml (three decimals, like every stored amount).
     static func water(_ ml: Double, day: String) {
-        let e = store.addWater(ml: ml, day: day)
+        let e = store.addWater(ml: NutritionMath.round3(ml), day: day)
         Haptics.light()
-        Toasts.shared.show(ToastModel(symbol: "drop.fill", text: "Added \(Fmt.whole(ml)) ml water", created: [e.id]))
+        Toasts.shared.show(ToastModel(symbol: "drop.fill", text: "Added \(Fmt.volume(ml, Units.current)) water", created: [e.id]))
     }
 
     static func delete(_ entries: [Entry]) {

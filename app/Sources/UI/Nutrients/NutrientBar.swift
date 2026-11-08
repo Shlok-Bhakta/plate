@@ -61,7 +61,16 @@ func nutrientAmount(_ x: Double?, unit: String) -> String {
     return Fmt.amount(x, unit: unit)
 }
 
+/// A nutrient amount in display units: water (wire unit ml) in fl oz or ml, the rest in their own unit.
+func nutrientAmount(_ x: Double?, unit: String, units: Units) -> String {
+    if unit == "ml", let x { return Fmt.volumeValue(x, units) }
+    return nutrientAmount(x, unit: unit)
+}
+
 extension NutrientInfo {
+    /// The unit as shown in display units: "fl oz" or "ml" for water, otherwise `displayUnit`.
+    func displayUnit(_ u: Units) -> String { unit == "ml" ? u.water.symbol : displayUnit }
+
     /// "Vitamin A" for "Vitamin A (RAE)"; short enough for chart rows.
     var shortName: String {
         name.replacingOccurrences(of: #" \(.*\)"#, with: "", options: .regularExpression)

@@ -81,8 +81,11 @@ struct GoalTargetRow: View {
     var key: String
     @Binding var expanded: String?
     @Environment(Store.self) private var store
+    @Environment(\.units) private var units
     @State private var value: Double = 0
     @State private var text = ""
+    /// Water's typed field in liters or fluid ounces; unchanged text keeps the exact ml.
+    @State private var waterInput = MetricInput(nil, factor: 1)
     @FocusState private var focused: Bool
 
     private var goals: Goals { store.goals ?? Goals() }
@@ -92,7 +95,7 @@ struct GoalTargetRow: View {
     private var override: Double? { isWater ? nil : goals.overrides[key] }
     private var isOpen: Bool { expanded == key }
     private var recalculating: Bool { GoalsRecalc.shared.active && override == nil && !isWater && goals.mode == "auto" }
-    private var unit: String { isWater ? "L" : info?.displayUnit ?? "" }
+    private var unit: String { isWater ? (units.water == .ml ? "L" : units.water.symbol) : info?.displayUnit ?? "" }
 
     private var name: String {
         switch key {
@@ -104,7 +107,7 @@ struct GoalTargetRow: View {
 
     private func display(_ v: Double?) -> String {
         guard let v else { return Fmt.missing }
-        if isWater { return "\(Fmt.liters(v, decimals: 1)) L" }
+        if isWater { return Fmt.waterGoal(v, units) }
         return Fmt.amountWithUnit(v, key: key)
     }
 
@@ -150,8 +153,16 @@ struct GoalTargetRow: View {
 
     private func load() {
         value = current ?? 0
-        text = isWater ? Fmt.liters(value, decimals: 2) : Fmt.trim(value)
+        if isWater {
+            waterInput = units.water == .ml ? MetricInput(value, factor: 1000) : MetricInput(value, factor: units.water.toMl(1), decimals: 0)
+            text = waterInput.initialText
+        } else {
+            text = Fmt.trim(value)
+        }
     }
+
+    /// Water's display unit per ml: liters or fluid ounces.
+    private var waterFactor: Double { units.water == .ml ? 1000 : units.water.toMl(1) }
 
     private var editor: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -165,7 +176,11 @@ struct GoalTargetRow: View {
                         .numberFont(22, .semibold, relativeTo: .title2)
                         .fixedSize()
                         .onChange(of: text) { _, t in
-                            if let v = parse(t) { value = min(GoalStep.maximum(key), isWater ? v * 1000 : v) }
+                            if isWater {
+                                if let ml = waterInput.metric(from: t) { value = min(GoalStep.maximum(key), ml) }
+                            } else if let v = parse(t) {
+                                value = min(GoalStep.maximum(key), v)
+                            }
                         }
                     Text(unit).font(.subheadline).foregroundStyle(.secondary)
                 }
@@ -190,7 +205,8 @@ struct GoalTargetRow: View {
         return override == nil ? "Setting a value saves it as an override of the auto target." : "Clear the override with ✕ to go back to auto."
     }
 
-    private var step: Double { GoalStep.size(key, value: isWater ? value : value) }
+    /// Water steps by 250 ml or a cup (8 fl oz); the others by GoalStep.
+    private var step: Double { isWater ? units.water.toMl(units.water.goalStep) : GoalStep.size(key, value: value) }
 
     private func stepButton(_ symbol: String, action: @escaping () -> Void) -> some View {
         Button { withAnimation(.snappy) { action() } } label: {
@@ -207,8 +223,16 @@ struct GoalTargetRow: View {
     }
 
     private func set(_ v: Double) {
+        if isWater {
+            // Snap in the shown unit, so fluid ounces land on whole cups.
+            let shownStep = units.water.goalStep
+            let shown = (units.water.fromMl(v) / shownStep).rounded() * shownStep
+            value = units.water.toMl(shown)
+            text = Fmt.decimal(value / waterFactor, decimals: units.water == .ml ? 2 : 0)
+            return
+        }
         value = (v / step).rounded() * step
-        text = isWater ? Fmt.liters(value, decimals: 2) : Fmt.trim(value)
+        text = Fmt.trim(value)
     }
 
     private func toggle() {

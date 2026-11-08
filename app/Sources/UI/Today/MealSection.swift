@@ -51,6 +51,7 @@ struct EntryRow: View {
     var isPastDay: Bool
     @Environment(Store.self) private var store
     @Environment(Router.self) private var router
+    @Environment(\.units) private var units
     @State private var highlight = false
 
     var body: some View {
@@ -59,7 +60,7 @@ struct EntryRow: View {
                 ProvenanceGlyph(entry: entry)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(entry.name).font(.body).foregroundStyle(.primary).lineLimit(1).truncationMode(.tail)
-                    let detail = entry.detailLine
+                    let detail = entry.detailLine(units)
                     if !detail.isEmpty {
                         Text(detail).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     }

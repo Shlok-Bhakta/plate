@@ -29,6 +29,7 @@ private struct EntryEditForm: View {
     var entry: Entry
     var close: () -> Void
     @Environment(Store.self) private var store
+    @Environment(\.units) private var units
     @State private var note = ""
     @State private var quick: [String: String] = [:]
     @State private var openFood = false
@@ -45,6 +46,16 @@ private struct EntryEditForm: View {
                         Text("Servings")
                         Spacer()
                         ServingStepper(value: entry.servings) { store.update(entry.rescaled(servings: $0)) }
+                    }
+                    if let g = entry.grams, g > 0, entry.servings > 0 {
+                        HStack {
+                            Text("Weight")
+                            Spacer()
+                            // Scales the entry by weight; the snapshot keeps its grams exact.
+                            WeightStepper(grams: g, unit: units.food) { new in
+                                store.update(entry.rescaled(servings: entry.servings * new / g))
+                            }
+                        }
                     }
                 }
                 Picker("Meal", selection: Binding(get: { entry.meal }, set: { m in edit { $0.meal = m } })) {
@@ -222,6 +233,56 @@ private struct EntryEditForm: View {
         store.update(e)
         Haptics.success()
         Toasts.shared.message("Saved \(food.name) as a food")
+    }
+}
+
+/// [ − ] 9 oz [ + ]: an entry's weight in the food unit, stepping 0.5 oz or 5 g and snapping to that step.
+struct WeightStepper: View {
+    /// Metric, as stored.
+    var grams: Double
+    var unit: FoodWeightUnit
+    var onChange: (Double) -> Void
+
+    private var shown: Double { unit.fromGrams(grams) }
+    /// Stepped values keep their half ounce above 10 oz ("10.5 oz"), unlike read-only weights.
+    private var text: String { "\(Fmt.foodInput(shown, unit)) \(unit.symbol)" }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            button("minus") { move(-1) }.disabled(shown <= unit.step + 0.0001)
+            Text(text)
+                .numberFont(17, .semibold, relativeTo: .body)
+                .lineLimit(1)
+                .fixedSize()
+                .frame(minWidth: 64)
+                .contentTransition(.numericText(value: grams))
+            button("plus") { move(1) }
+        }
+        .sensoryFeedback(.selection, trigger: grams)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Weight")
+        .accessibilityValue("\(Fmt.foodInput(shown, unit)) \(unit.name)")
+        .accessibilityAdjustableAction { d in
+            if d == .increment { move(1) } else if d == .decrement { move(-1) }
+        }
+    }
+
+    /// One step in the shown unit, landing on a multiple of it (9.0 oz from 8.99 oz, not 9.49).
+    private func move(_ direction: Double) {
+        let step = unit.step
+        let next = max(step, ((shown + direction * step) / step).rounded() * step)
+        guard abs(next - shown) > 0.0001 else { return }
+        onChange(NutritionMath.round3(unit.toGrams(next)))
+    }
+
+    private func button(_ symbol: String, _ action: @escaping () -> Void) -> some View {
+        Button { withAnimation(.snappy) { action() } } label: {
+            Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
+                .frame(width: 40, height: 32)
+                .background(Palette.chip, in: Capsule())
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.primary)
     }
 }
 
