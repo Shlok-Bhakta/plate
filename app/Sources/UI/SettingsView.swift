@@ -1,4 +1,5 @@
-// DESIGN 4.10 Settings, pushed from the gear in Today: the server and sync status card, Goals (mode,
+// DESIGN 4.10 Settings, pushed from the gear in Today: the server and sync status card, Apple Health
+// (Settings/HealthSection.swift), Goals (mode,
 // plan, kcal and macro targets with auto/override badges and inline editors, water, micronutrients,
 // meal split, limits), "How your goal is set" from `goals.basis`, and About. Goal writes go through
 // Store.updateGoals; the server recomputes targets and the app shows "Recalculating…" until they sync.
@@ -10,11 +11,13 @@ struct SettingsView: View {
     @State private var showMicros = false
     @State private var showSplit = false
     @State private var showLimits = false
+    @State private var showHealthActivity = false
 
     var body: some View {
         ScrollViewReader { proxy in
             Form {
                 ServerSection()
+                HealthSection(showActivity: $showHealthActivity).id("health")
                 if let g = store.goals {
                     goalsSection(g)
                     BasisSection(goals: g).id("basis")
@@ -29,16 +32,18 @@ struct SettingsView: View {
             .navigationDestination(isPresented: $showMicros) { MicronutrientTargetsView() }
             .navigationDestination(isPresented: $showSplit) { MealSplitView() }
             .navigationDestination(isPresented: $showLimits) { LimitsView() }
+            .navigationDestination(isPresented: $showHealthActivity) { HealthActivityView() }
             .onChange(of: store.goals?.version) { _, v in GoalsRecalc.shared.observe(v) }
             .task {
-                // Debug: -PlateScreen goals | basis | about | micros | mealsplit | limits
+                // Debug: -PlateScreen goals | basis | about | health | micros | mealsplit | limits | healthlog
                 switch UserDefaults.standard.string(forKey: "PlateScreen") {
                 case "micros": showMicros = true
                 case "mealsplit": showSplit = true
                 case "limits": showLimits = true
-                case let target? where ["goals", "basis", "about"].contains(target):
+                case "healthlog": showHealthActivity = true
+                case let target? where ["goals", "basis", "about", "health"].contains(target):
                     try? await Task.sleep(for: .milliseconds(500))
-                    proxy.scrollTo(target, anchor: .top)
+                    proxy.scrollTo(target, anchor: target == "health" ? .center : .top)
                 default: break
                 }
                 if let key = UserDefaults.standard.string(forKey: "PlateGoalEdit") { expanded = key }
@@ -259,7 +264,7 @@ private struct ServerSection: View {
 }
 
 /// A 10 pt status dot with a soft halo; the halo breathes while syncing.
-private struct StatusDot: View {
+struct StatusDot: View {
     var color: Color
     var pulsing: Bool
     @State private var breathe = false
@@ -281,7 +286,7 @@ private struct StatusDot: View {
 }
 
 /// "synced 3 s ago", ticking each second.
-private struct LastSyncText: View {
+struct LastSyncText: View {
     var date: Date?
     var demo: Bool
 

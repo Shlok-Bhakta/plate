@@ -1,5 +1,5 @@
-// Plate: the app entry point, crash breadcrumbs and Gala reporting, and the debug launch arguments
-// used for demo mode and screenshots.
+// Plate: the app entry point, crash breadcrumbs and Gala reporting, the Apple Health sync's launch path
+// (Sources/HealthSync), and the debug launch arguments used for demo mode and screenshots.
 //
 //   -PlateDemo YES            seed the demo fixture and disable networking
 //   -PlateScreen <name>       open a screen at launch: add, quickadd, create, food, scanner, entry,
@@ -23,19 +23,49 @@
 //   Library (wave 2): -PlateScreen recipes | foods | recipe (edit a recipe) | newrecipe | picker
 //                     (ingredient picker) | ingredient (amount editor) | recipedetail;
 //                     -PlateSegment favorites|foods|recipes; -PlateLibraryQuery <text>
-//   Settings (wave 2): -PlateScreen goals | basis | about (scroll) | micros | mealsplit | limits;
-//                     -PlateGoalEdit <key> opens a goal's inline editor
+//   Settings (wave 2): -PlateScreen goals | basis | about | health (scroll) | micros | mealsplit | limits |
+//                     healthlog (Apple Health activity);
+//                     -PlateGoalEdit <key> opens a goal's inline editor;
+//                     -PlateHealth syncing|retry|none shows another Apple Health state in demo mode
 import SwiftUI
 import UIKit
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    /// The previous run's breadcrumbs, shown in Settings → Apple Health → Activity.
+    static private(set) var previousRun: String?
+
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // Health self-tests, run in a throwaway simulator by ios-test.sh.
+        if CommandLine.arguments.contains("--selftest") {
+            Task { exit(await HealthSync.selfTest() ? 0 : 1) }
+            return true
+        }
+        if CommandLine.arguments.contains("--startup-test") {
+            HealthSync.shared.runStartupTest()
+            return true
+        }
         let previous = Breadcrumbs.start()
+        Self.previousRun = previous
         GalaReporter.start(captureOutput: false, screenshotAfter: 8)
         Breadcrumbs.drop("launch")
         if let previous, previous.contains("FATAL") {
             GalaReporter.log("Plate previous run:\n" + previous.split(separator: "\n").suffix(60).joined(separator: "\n"))
+        }
+        // Demo mode never touches Health or the network.
+        guard !UserDefaults.standard.bool(forKey: "PlateDemo") else { return true }
+        // The health sync's launch path, unchanged from the Personal Health app. Background delivery only
+        // wakes the app for observers registered during launch.
+        Task { @MainActor in
+            // Send the previous run's last steps to crabcake first, and wait for it, so a run that
+            // gets killed still leaves a report behind. Then start the Health work.
+            if let previous, !previous.isEmpty {
+                let tail = previous.split(separator: "\n").suffix(60).joined(separator: "\n")
+                await HealthSync.shared.sendDiagnostics(tail)
+            }
+            try? await Task.sleep(for: .seconds(1))
+            HealthSync.shared.startObserving()
+            HealthSync.shared.syncEverything()
         }
         return true
     }
@@ -105,7 +135,8 @@ enum DebugLaunch {
         case "scanner": router.openAdd(start: .scanner)
         case "entry":
             if let e = store.summary(for: router.day).entries(.breakfast).first { router.editing = EntryRef(id: e.id) }
-        case "settings", "goals", "basis", "about", "micros", "mealsplit", "limits": router.todayPath = [.settings]
+        case "settings", "goals", "basis", "about", "health", "healthlog", "micros", "mealsplit", "limits":
+            router.todayPath = [.settings]
         case "nutrients": router.todayPath = [.nutrients(day: router.day)]
         case "trends": router.tab = .trends
         case "library", "recipes", "foods", "recipe", "newrecipe", "picker", "ingredient", "recipedetail":

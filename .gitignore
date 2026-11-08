@@ -1,9 +1,11 @@
-# The app's server token. Written by `food rotate-token`; never commit it.
+# The app's server tokens. Written by `food rotate-token` and the health rotate-token.sh; never commit them.
 app/Secrets.swift
+app/HealthSecrets.swift
 server/target/
 .gala/
 *.ipa
 .DS_Store
-# Plate app: secrets anywhere, local simulator builds.
+# Plate app: secrets anywhere (food and health tokens), local simulator builds.
 Secrets.swift
+HealthSecrets.swift
 app/build/

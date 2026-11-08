@@ -103,6 +103,11 @@ struct RootView: View {
             if now == .active { router.rollDayIfNeeded() }
             store.setActive(now == .active)
         }
+        .onChange(of: phase) { _, now in
+            // Apple Health: opening the app always syncs, as in the Personal Health app. It's a no-op
+            // until launch has registered the observers, and while a sync is running.
+            if now == .active && !store.isDemo { HealthSync.shared.syncEverything() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in router.rollDayIfNeeded() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             router.rollDayIfNeeded()

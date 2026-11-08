@@ -4,7 +4,7 @@
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>Plate</string>
-  <key>CFBundleIdentifier</key><string>app.marginallybetter.plate</string>
+  <key>CFBundleIdentifier</key><string>app.marginallybetter.personalhealth</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Plate</string>
   <key>CFBundleDisplayName</key><string>Plate</string>
@@ -19,6 +19,9 @@
   <key>UILaunchScreen</key><dict/>
   <key>UIApplicationSupportsIndirectInputEvents</key><true/>
   <key>ITSAppUsesNonExemptEncryption</key><false/>
+  <key>NSHealthShareUsageDescription</key><string>Plate reads your Health data and sends it to your own server, crabcake, over Tailscale. Nothing goes anywhere else.</string>
+  <key>NSHealthUpdateUsageDescription</key><string>Plate never writes to Health.</string>
+  <key>NSHealthClinicalHealthRecordsShareUsageDescription</key><string>Plate doesn't read clinical records.</string>
   <key>NSCameraUsageDescription</key><string>Plate uses the camera to read barcodes on food packages, so you can log them in one tap.</string>
 </dict>
 </plist>

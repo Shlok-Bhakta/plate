@@ -9,7 +9,7 @@ Plate is Shlok's food tracker. An agent on crabcake does most of the logging, us
 | Part | Where | What |
 |---|---|---|
 | `server/` | built and run on crabcake | `food`, one Rust binary. `food serve` is the service; every other subcommand is a CLI client of its Unix socket. |
-| `app/` | built on the Mac by Gala | **Plate**, a SwiftUI iPhone app (iOS 26+, Liquid Glass), built with plain `swiftc` like `~/Projects/personal-health/app` on crabcake. |
+| `app/` | built on the Mac by Gala | **Plate**, a SwiftUI iPhone app (iOS 26+, Liquid Glass), built with plain `swiftc`. It also carries the Apple Health sync (see "Health sync"). |
 | `skill/food/SKILL.md` | installed at `~/.agents/skills/food` on crabcake | A pointer: agents learn the CLI from its own help (`food --help`, `food <command> --help`). |
 | `docs/DESIGN.md` | | The visual design spec for the app. |
 
@@ -115,6 +115,16 @@ All routes except `/v1/ping` need the bearer token. Bodies are JSON. Errors are 
 ## Sync on the phone
 
 The phone keeps a local cache of every synced table in Codable JSON files in Application Support, plus a persisted outbox of mutations. Changes apply to the local cache immediately (optimistic), then flush to `/v1/mutations`. While the app is in the foreground it loops on `GET /v1/sync?since=<last>&wait=25`. It works offline and retries with backoff. The app never computes goals; it reads them.
+
+## Health sync
+
+The Personal Health iPhone app (`crabcake:~/Projects/personal-health/app`, now superseded) was merged into Plate, so there's one app. The backends stay separate: food goes to the food service on :8445, Health samples to the health service on :8444 (`POST /ingest`, raw-DEFLATE JSON, `kind = "hk"` batches and `kind = "diag"` breadcrumbs).
+
+- **Code:** `app/Sources/HealthSync/` is the health app's `Sync.swift`, `Payload.swift` and `Types.swift`, copied unchanged except that its `Secrets` enum is now `HealthSecrets`. `Breadcrumbs` and `GalaReporter` were identical and are shared from `Sources/Support`. The launch path (send the previous run's breadcrumbs, then register observers and background delivery, then a full sync) is in `App.swift`; foreground syncs are in `RootView`. Demo mode skips all of it.
+- **Bundle id:** Plate took over `app.marginallybetter.personalhealth`, so installing it upgrades the old app in place and keeps its Health authorization, UserDefaults and caches. Gala signs it with the "Personal Health Development" profile, whose entitlements (HealthKit, background delivery) it applies; there's no entitlements file.
+- **Persisted state, never rename:** UserDefaults `sent`, `lastSync`, `requested`, `lastDailySync` and `anchor.<HK type identifier>` (secure-archived `HKQueryAnchor`), plus `Library/Caches/breadcrumbs.txt`. Renaming any of them re-uploads the whole history. `Tests/health_state_test.py` checks them. Plate's own files live in `Application Support/Plate/`.
+- **Secrets:** `app/HealthSecrets.swift` (`enum HealthSecrets { url, token }`, gitignored, mode 600), found by the same lookup as `Secrets.swift`, including `~/.config/plate/HealthSecrets.swift`. `crabcake:~/Projects/personal-health/app/rotate-token.sh` issues a new token and writes both copies over ssh; then redeliver Plate.
+- **Settings → Apple Health** shows the last upload, samples sent in the last run, the permission state, the daily sync, Sync now, and an Activity screen with this run's notes and breadcrumbs.
 
 ## CLI (agents)
 
