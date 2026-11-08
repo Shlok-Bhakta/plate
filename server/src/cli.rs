@@ -1,41 +1,43 @@
 //! The `food` command line, for agents on crabcake. Readable text by default, JSON with --json.
+//! Its documentation is its help (help.rs).
 
 use crate::socket::call;
-use crate::{healthpull, nutrients, time, usda};
+use crate::{healthpull, help, nutrients, time, usda};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::Read;
 
-pub const USAGE: &str = "usage:
-  food today [--date D] [--json]
-  food log \"name\" [--kcal N --protein N --carbs N --fat N ...] [--n key=val ...] [--meal M] [--date D] [--servings X] [--grams G] [--note T] [--brand B]
-  food log --food <id|source_ref> [--servings X | --grams G] [--meal M] [--date D]
-  food log --catalog <fdc id or query> --grams G [--meal M] [--date D]
-  food log --json [--json-out] < items.json   [{name, grams?, servings?, nutrients?, catalog?, food?, meal?, date?, note?}]
-  food entries [--date D | --from D --to D] [--json]
-  food edit <entry-id> [--servings X] [--grams G] [--meal M] [--date D] [--name T] [--note T]
-  food rm <entry-id>...
-  food search \"query\" [--limit N] [--no-off] [--json]
-  food barcode <code> [--json]
-  food suggest [--meal M] [--json]
-  food food add --json < food.json | food food list [--favorites] | food food fav <id> [--off] | food food rm <id>
-  food recipe add --json < recipe.json
-  food goals [--json] | food goals set key=val... | food goals plan cut|maintain|bulk | food goals auto | food goals manual
-  food report [--days 7] [--json]
-  food health-refresh [--json]
-  food query \"SELECT ...\"
-  food rotate-token [grace-hours] | food seed-usda | food serve
-Dates: YYYY-MM-DD, today, yesterday or -N. Meals: breakfast, lunch, dinner, snack.";
+const SWITCHES: &[&str] = &["json", "json-out", "favorites", "off", "no-off", "help"];
 
-const SWITCHES: &[&str] = &["json", "json-out", "favorites", "off", "no-off"];
+/// A short usage error that points at the command's help.
+fn usage(command: &str, message: impl std::fmt::Display) -> String {
+    format!("{message}\n  see `food {command} --help`")
+}
+
+/// The flags each command takes, besides --json. `true`: the nutrient flags too.
+fn allowed_flags(command: &str) -> Option<(&'static [&'static str], bool)> {
+    Some(match command {
+        "today" => (&["date"], false),
+        "log" => (&["catalog", "food", "servings", "grams", "meal", "date", "note", "brand", "json-out", "n"], true),
+        "entries" => (&["date", "from", "to"], false),
+        "edit" => (&["servings", "grams", "meal", "date", "name", "note", "n"], true),
+        "search" => (&["limit", "no-off"], false),
+        "suggest" => (&["meal"], false),
+        "food" => (&["favorites", "off"], false),
+        "report" => (&["days"], false),
+        "rm" | "barcode" | "recipe" | "goals" | "health-refresh" | "query" | "rotate-token" | "seed-usda" => (&[], false),
+        _ => return None,
+    })
+}
 
 struct Args {
+    command: String,
     positional: Vec<String>,
     flags: HashMap<String, Vec<String>>,
 }
 
 impl Args {
-    fn parse(raw: &[String]) -> Result<Args, String> {
+    fn parse(command: &str, raw: &[String]) -> Result<Args, String> {
         let mut positional = Vec::new();
         let mut flags: HashMap<String, Vec<String>> = HashMap::new();
         let mut i = 0;
@@ -53,7 +55,7 @@ impl Args {
                         Some(v) => v,
                         None => {
                             i += 1;
-                            raw.get(i).cloned().ok_or_else(|| format!("--{name} needs a value"))?
+                            raw.get(i).cloned().ok_or_else(|| usage(command, format!("--{name} needs a value")))?
                         }
                     };
                     flags.entry(name).or_default().push(value);
@@ -63,7 +65,20 @@ impl Args {
             }
             i += 1;
         }
-        Ok(Args { positional, flags })
+        let args = Args { command: command.to_string(), positional, flags };
+        if let Some((allowed, nutrient_flags)) = allowed_flags(command) {
+            for name in args.flags.keys() {
+                let known = matches!(name.as_str(), "json" | "help") || allowed.contains(&name.as_str()) || (nutrient_flags && nutrients::find(name).is_some());
+                if !known {
+                    return Err(usage(command, format!("food {command} has no --{name}")));
+                }
+            }
+        }
+        Ok(args)
+    }
+
+    fn usage(&self, message: impl std::fmt::Display) -> String {
+        usage(&self.command, message)
     }
 
     fn has(&self, name: &str) -> bool {
@@ -75,7 +90,7 @@ impl Args {
     }
 
     fn number(&self, name: &str) -> Result<Option<f64>, String> {
-        self.get(name).map(|v| v.parse::<f64>().map_err(|_| format!("--{name} needs a number, not {v:?}"))).transpose()
+        self.get(name).map(|v| v.parse::<f64>().map_err(|_| self.usage(format!("--{name} needs a number, not {v:?}")))).transpose()
     }
 
     fn pos(&self, i: usize) -> Option<&str> {
@@ -97,9 +112,21 @@ fn print_json(value: &Value) {
     println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
 }
 
+/// True when the command line asks for help, which never needs the service.
+pub fn wants_help(raw: &[String]) -> bool {
+    help::requested(raw).is_some()
+}
+
 pub fn run(raw: &[String]) -> Result<(), String> {
-    let Some(command) = raw.first() else { return Err(USAGE.to_string()) };
-    let args = Args::parse(&raw[1..])?;
+    if let Some(text) = help::requested(raw) {
+        print!("{}", text?);
+        return Ok(());
+    }
+    let command = &raw[0];
+    if allowed_flags(command).is_none() {
+        return Err(format!("unknown command {command:?}; run `food --help` for the list"));
+    }
+    let args = Args::parse(command, &raw[1..])?;
     let json_out = args.has("json");
     match command.as_str() {
         "today" => {
@@ -130,7 +157,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
             }
         }
         "edit" => {
-            let id = args.pos(0).ok_or("food edit <entry-id> [--servings X] [--grams G] [--meal M] [--date D] [--name T]")?;
+            let id = args.pos(0).ok_or_else(|| args.usage("food edit needs an entry id"))?;
             let mut changes = json!({});
             for key in ["servings", "grams"] {
                 if let Some(x) = args.number(key)? { changes[key] = json!(x); }
@@ -145,7 +172,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         }
         "rm" => {
             if args.positional.is_empty() {
-                return Err("food rm <entry-id>...".to_string());
+                return Err(args.usage("food rm needs one or more entry ids"));
             }
             let reply = call(json!({"cmd": "rm", "table": "entries", "ids": args.positional}))?;
             if json_out { print_json(&reply) } else {
@@ -156,7 +183,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         }
         "search" => {
             let q = args.positional.join(" ");
-            if q.trim().is_empty() { return Err("food search \"query\"".to_string()); }
+            if q.trim().is_empty() { return Err(args.usage("food search needs a query")); }
             let limit = args.number("limit")?.unwrap_or(15.0) as u64;
             let reply = call(json!({"cmd": "search", "q": q, "limit": limit, "off": !args.has("no-off")}))?;
             if json_out { print_json(&reply) } else {
@@ -166,7 +193,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
             }
         }
         "barcode" => {
-            let code = args.pos(0).ok_or("food barcode <code>")?;
+            let code = args.pos(0).ok_or_else(|| args.usage("food barcode needs the barcode digits"))?;
             let reply = call(json!({"cmd": "barcode", "code": code}))?;
             if reply["food"].is_null() {
                 if json_out { print_json(&json!({"food": null})) } else { println!("no product with barcode {code}") }
@@ -190,7 +217,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         }
         "food" => food_command(&args, json_out)?,
         "recipe" => {
-            if args.pos(0) != Some("add") { return Err("food recipe add --json < recipe.json".to_string()); }
+            if args.pos(0) != Some("add") { return Err(args.usage("use food recipe add --json < recipe.json")); }
             let mut recipe = stdin_json()?;
             recipe["kind"] = json!("recipe");
             let reply = call(json!({"cmd": "food-add", "food": recipe}))?;
@@ -208,21 +235,21 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         }
         "query" => {
             let sql = args.positional.join(" ");
-            let reply = call(json!({"cmd": "query", "sql": sql}))?;
+            if sql.trim().is_empty() { return Err(args.usage("food query needs a SELECT")); }
+        let reply = call(json!({"cmd": "query", "sql": sql}))?;
             println!("{}", serde_json::to_string_pretty(&reply["rows"]).unwrap_or_default());
             if reply["truncated"] == true {
                 eprintln!("truncated: only the first {} rows (or 16 MB) came back; add a LIMIT or aggregate", reply["rows"].as_array().map_or(0, Vec::len));
             }
         }
         "rotate-token" => {
-            let grace = args.pos(0).map(|h| h.parse::<i64>().map_err(|_| USAGE.to_string())).transpose()?.unwrap_or(48);
+            let grace = args.pos(0).map(|h| h.parse::<i64>().map_err(|_| args.usage("grace-hours must be a whole number"))).transpose()?.unwrap_or(48);
             let reply = call(json!({"cmd": "rotate-token", "grace_hours": grace}))?;
             eprintln!("old tokens stop working at {} UTC", reply["old_tokens_expire"].as_str().unwrap_or("?"));
             println!("{}", reply["token"].as_str().unwrap_or(""));
         }
         "seed-usda" => usda::seed()?,
-        "help" | "--help" | "-h" => println!("{USAGE}"),
-        other => return Err(format!("unknown command {other:?}\n{USAGE}")),
+        other => return Err(format!("unknown command {other:?}; run `food --help` for the list")),
     }
     Ok(())
 }
@@ -236,9 +263,9 @@ fn nutrient_flags(args: &Args) -> Result<Map<String, Value>, String> {
         }
     }
     for pair in args.flags.get("n").cloned().unwrap_or_default() {
-        let (key, value) = pair.split_once('=').ok_or_else(|| format!("--n wants key=value, not {pair:?}"))?;
-        nutrients::find(key).ok_or_else(|| format!("unknown nutrient {key:?}"))?;
-        out.insert(key.into(), json!(value.parse::<f64>().map_err(|_| format!("{key} needs a number"))?));
+        let (key, value) = pair.split_once('=').ok_or_else(|| args.usage(format!("--n wants key=value, not {pair:?}")))?;
+        nutrients::find(key).ok_or_else(|| args.usage(format!("unknown nutrient {key:?} (see `food help nutrients`)")))?;
+        out.insert(key.into(), json!(value.parse::<f64>().map_err(|_| args.usage(format!("{key} needs a number")))?));
     }
     Ok(out)
 }
@@ -262,7 +289,7 @@ fn log(args: &Args) -> Result<(), String> {
         } else {
             let name = args.positional.join(" ");
             if name.trim().is_empty() {
-                return Err(USAGE.to_string());
+                return Err(args.usage("give a name, --catalog, --food, or --json with items on stdin"));
             }
             item["name"] = json!(name);
             item["nutrients"] = Value::Object(nutrient_flags(args)?);
@@ -317,7 +344,7 @@ fn food_command(args: &Args, json_out: bool) -> Result<(), String> {
             }
         }
         Some("fav") => {
-            let id = args.pos(1).ok_or("food food fav <id> [--off]")?;
+            let id = args.pos(1).ok_or_else(|| args.usage("food food fav needs a food id"))?;
             let reply = call(json!({"cmd": "fav", "id": id, "on": !args.has("off")}))?;
             if json_out { print_json(&reply) } else {
                 println!("{} {}", if args.has("off") { "unfavorited" } else { "favorited" }, reply["food"]["name"].as_str().unwrap_or(""));
@@ -325,7 +352,7 @@ fn food_command(args: &Args, json_out: bool) -> Result<(), String> {
         }
         Some("rm") => {
             let ids: Vec<String> = args.positional[1..].to_vec();
-            if ids.is_empty() { return Err("food food rm <id>...".to_string()); }
+            if ids.is_empty() { return Err(args.usage("food food rm needs one or more food ids")); }
             let reply = call(json!({"cmd": "rm", "table": "foods", "ids": ids}))?;
             if json_out { print_json(&reply) } else {
                 for r in reply["removed"].as_array().cloned().unwrap_or_default() {
@@ -333,7 +360,8 @@ fn food_command(args: &Args, json_out: bool) -> Result<(), String> {
                 }
             }
         }
-        _ => return Err("food food add --json < food.json | food food list [--favorites] | food food fav <id> [--off] | food food rm <id>".to_string()),
+        Some(other) => return Err(args.usage(format!("unknown food subcommand {other:?}; use add, list, fav or rm"))),
+        None => return Err(args.usage("use food food add, list, fav or rm")),
     }
     Ok(())
 }
@@ -349,22 +377,22 @@ fn goals_command(args: &Args, json_out: bool) -> Result<(), String> {
         Some("manual") => json!({"mode": "manual"}),
         Some("plan") => match args.pos(1) {
             Some(p @ ("cut" | "maintain" | "bulk")) => json!({"plan": p}),
-            _ => return Err("food goals plan cut|maintain|bulk".to_string()),
+            _ => return Err(args.usage("use food goals plan cut|maintain|bulk")),
         },
         Some("set") => {
             let mut changes = json!({"overrides": {}});
             if args.positional.len() < 2 {
-                return Err("food goals set key=val... (a nutrient key, plan, mode or water_ml; key=auto clears an override)".to_string());
+                return Err(args.usage("food goals set needs key=value pairs"));
             }
             for pair in &args.positional[1..] {
-                let (key, value) = pair.split_once('=').ok_or_else(|| format!("goals set wants key=value, not {pair:?}"))?;
+                let (key, value) = pair.split_once('=').ok_or_else(|| args.usage(format!("goals set wants key=value, not {pair:?}")))?;
                 match key {
                     "plan" | "mode" => { changes[key] = json!(value); }
                     "water_ml" | "water" => {
                         changes["water_ml"] = json!(value.parse::<f64>().map_err(|_| "water_ml needs a number")?);
                     }
                     _ => {
-                        nutrients::find(key).ok_or_else(|| format!("unknown nutrient {key:?}"))?;
+                        nutrients::find(key).ok_or_else(|| args.usage(format!("unknown nutrient {key:?} (see `food help nutrients`)")))?;
                         changes["overrides"][key] = if matches!(value, "" | "auto" | "none") {
                             Value::Null
                         } else {
@@ -375,7 +403,7 @@ fn goals_command(args: &Args, json_out: bool) -> Result<(), String> {
             }
             changes
         }
-        Some(other) => return Err(format!("unknown goals command {other:?}")),
+        Some(other) => return Err(args.usage(format!("unknown goals command {other:?}"))),
     };
     let reply = call(json!({"cmd": "goals-update", "changes": changes}))?;
     if json_out { print_json(&reply) } else { print!("{}", format_goals(&reply["goals"])) }
@@ -592,14 +620,14 @@ mod tests {
     #[test]
     fn flags_parse() {
         let raw: Vec<String> = ["Burrito", "bowl", "--kcal", "750", "--n", "vit_c=30", "--json", "--meal=lunch"].iter().map(|s| s.to_string()).collect();
-        let args = Args::parse(&raw).unwrap();
+        let args = Args::parse("log", &raw).unwrap();
         assert_eq!(args.positional, vec!["Burrito", "bowl"]);
         assert!(args.has("json"));
         assert_eq!(args.get("meal"), Some("lunch"));
         let n = nutrient_flags(&args).unwrap();
         assert_eq!(n["kcal"], json!(750.0));
         assert_eq!(n["vit_c"], json!(30.0));
-        assert!(Args::parse(&["--kcal".to_string()]).is_err());
+        assert!(Args::parse("log", &["--kcal".to_string()]).is_err());
         assert_eq!(num(12345.4), "12,345");
         assert_eq!(num(-1000.0), "-1,000");
         assert_eq!(amount(1.26), "1.3");
@@ -624,6 +652,31 @@ mod tests {
         assert!(text.starts_with("logged 01234567  Rice, white, cooked, no added fat · 200 g · 260 kcal · 5.4 g protein (fdc:2708408, for \"rice white cooked\") to dinner\n"), "{text}");
         assert!(text.contains("logged abcdef01  Salsa verde · 30 g · 15 kcal · 0 g protein (agent:salsa-verde) to dinner"), "{text}");
         assert!(text.ends_with("2026-11-08: 275 / 2,000 kcal (1,725 left) · protein 5 / 150 g (145 to go)\n"), "{text}");
-        assert!(Args::parse(&["--json".to_string(), "--json-out".to_string()]).unwrap().has("json-out"));
+        assert!(Args::parse("log", &["--json".to_string(), "--json-out".to_string()]).unwrap().has("json-out"));
+    }
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn help_is_a_flag_and_bad_usage_points_at_help() {
+        // --help never wants a value, and help requests return before any socket call.
+        assert!(Args::parse("recipe", &strings(&["--help"])).unwrap().has("help"));
+        for line in [&["recipe", "--help"][..], &["recipe", "add", "-h"], &["food", "fav", "--help"], &["goals", "set", "-h"],
+                     &["log", "--json", "--help"], &["help", "log"], &["help", "nutrients"], &[]] {
+            assert!(run(&strings(line)).is_ok(), "{line:?}");
+        }
+        let error = Args::parse("log", &strings(&["Toast", "--kcal", "80", "--catlog", "x"])).err().unwrap();
+        assert!(error.contains("--catlog") && error.contains("food log --help"), "{error}");
+        assert!(Args::parse("edit", &strings(&["abcd", "--vit_c", "30", "--n", "iron=2"])).is_ok());
+        assert!(Args::parse("today", &strings(&["--kcal", "5"])).is_err());
+        assert!(Args::parse("search", &strings(&["rice", "--no-off", "--limit", "5", "--json"])).is_ok());
+        let error = Args::parse("log", &strings(&["--grams"])).err().unwrap();
+        assert!(error.contains("food log --help"), "{error}");
+        let error = run(&strings(&["lgo"])).unwrap_err();
+        assert!(error.contains("food --help"), "{error}");
+        let error = run(&strings(&["goals", "plan", "shred"])).unwrap_err();
+        assert!(error.contains("food goals --help"), "{error}");
     }
 }

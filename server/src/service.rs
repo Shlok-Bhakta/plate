@@ -514,7 +514,7 @@ pub fn update_goals(state: &State, changes: &Value) -> Result<Value, String> {
         if let Some(set) = changes["overrides"].as_object() {
             for (key, value) in set {
                 if nutrients::find(key).is_none() {
-                    return Err(format!("unknown nutrient {key:?}; the keys are listed by GET /v1/meta and in the skill"));
+                    return Err(format!("unknown nutrient {key:?}; see `food help nutrients`"));
                 }
                 if value.is_null() {
                     goals["overrides"].as_object_mut().map(|o| o.remove(key));

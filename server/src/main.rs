@@ -10,6 +10,7 @@ mod cli;
 mod db;
 mod goals;
 mod healthpull;
+mod help;
 mod http;
 mod nutrients;
 mod off;
@@ -25,8 +26,13 @@ use std::sync::Arc;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        Some("serve") => serve(),
-        _ => cli::run(&args),
+        Some("serve") if !cli::wants_help(&args) => serve(),
+        _ => {
+            // `food --help | head` should end quietly, not panic on the closed pipe. Only the
+            // CLI: the service must survive a client that hangs up.
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+            cli::run(&args)
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
