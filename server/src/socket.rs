@@ -3,7 +3,8 @@
 //! (SO_PEERCRED); only root and crabcake are served. Unlike health's socket, this one can write.
 
 use crate::db::{self, State};
-use crate::{catalog, goals, http, service};
+use crate::http::{self, Gate};
+use crate::{catalog, goals, service};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -29,13 +30,43 @@ pub fn spawn(state: Arc<State>) -> Result<(), String> {
     let listener = UnixListener::bind(&path).map_err(|e| format!("can't listen on {}: {e}", path.display()))?;
     // Anyone may connect; the peer check decides who is answered.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).map_err(|e| e.to_string())?;
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let state = state.clone();
-            std::thread::spawn(move || serve_client(&state, stream));
-        }
-    });
+    std::thread::Builder::new()
+        .name("socket".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                accept(&state, stream, &CLIENTS);
+            }
+        })
+        .map_err(|e| format!("can't start the socket thread: {e}"))?;
     Ok(())
+}
+
+/// Connections served at once; past this a caller is told to try again.
+static CLIENTS: Gate = Gate::new(16);
+
+fn accept(state: &Arc<State>, stream: UnixStream, gate: &'static Gate) {
+    let Some(pass) = gate.enter() else {
+        refuse(stream, "the food service is busy; try again");
+        return;
+    };
+    // A second handle on the connection, to answer on if its thread can't start.
+    let spare = stream.try_clone();
+    let state = state.clone();
+    let spawned = std::thread::Builder::new().name("socket-client".into()).spawn(move || {
+        let _pass = pass;
+        serve_client(&state, stream);
+    });
+    if let Err(error) = spawned {
+        eprintln!("can't start a socket thread: {error}");
+        if let Ok(stream) = spare {
+            refuse(stream, "the food service can't start a worker; try again");
+        }
+    }
+}
+
+fn refuse(mut stream: UnixStream, error: &str) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.write_all((json!({"ok": false, "error": error}).to_string() + "\n").as_bytes());
 }
 
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
@@ -51,6 +82,7 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
 
 fn serve_client(state: &State, mut stream: UnixStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
     let reply = match peer_uid(&stream) {
         Some(uid) if allowed(uid) => {
             let mut line = String::new();
@@ -151,6 +183,30 @@ mod tests {
         if unsafe { libc::getuid() } != 1234 {
             assert!(!allowed(1234));
         }
+    }
+
+    #[test]
+    fn a_full_socket_refuses_with_an_error() {
+        let state = Arc::new(State::new(db::memory()));
+        let gate: &'static Gate = Box::leak(Box::new(Gate::new(1)));
+        let held = gate.enter();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        accept(&state, theirs, gate);
+        let mut reply = String::new();
+        BufReader::new(&ours).read_line(&mut reply).unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].as_str().unwrap().contains("busy"));
+        drop(held);
+        // With room again, the connection is served (and its pass given back after).
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        accept(&state, theirs, gate);
+        ours.write_all(b"{\"cmd\":\"ping\"}\n").unwrap();
+        let mut reply = String::new();
+        ours.read_to_string(&mut reply).unwrap();
+        assert!(reply.contains("\"ok\":true"), "{reply}");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(gate.enter().is_some());
     }
 
     #[test]

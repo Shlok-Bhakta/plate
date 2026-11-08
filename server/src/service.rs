@@ -437,14 +437,19 @@ pub fn report(db: &Connection, days: i64) -> Result<Value, String> {
     if includes_today {
         complete = per_day.iter().filter(|d| d["entries"].as_u64() > Some(0)).collect();
     }
-    let n = complete.len().max(1) as f64;
-    let avg = |key: &str| complete.iter().map(|d| d["totals"][key].as_f64().unwrap_or(0.0)).sum::<f64>() / n;
+    // Each nutrient is averaged over the days that have data for it: a day whose entries never
+    // mention iron says nothing about iron, so it isn't a zero.
     let mut averages = Map::new();
+    let mut coverage = Map::new();
     for nutrient in nutrients::ALL {
-        if complete.iter().any(|d| d["totals"].get(nutrient.key).is_some()) {
-            averages.insert(nutrient.key.into(), json!(nutrients::round(avg(nutrient.key))));
+        let known: Vec<f64> = complete.iter().filter_map(|d| d["totals"].get(nutrient.key).and_then(Value::as_f64)).collect();
+        if !known.is_empty() {
+            averages.insert(nutrient.key.into(), json!(nutrients::round(known.iter().sum::<f64>() / known.len() as f64)));
+            coverage.insert(nutrient.key.into(), json!(known.len()));
         }
     }
+    // Shortfalls and limits only count a nutrient known on at least half the logged days.
+    let enough = |key: &str| coverage.get(key).and_then(Value::as_u64).unwrap_or(0) as usize * 2 >= complete.len().max(1);
     let kcal_target = targets["kcal"].as_f64();
     let protein_target = targets["protein"].as_f64();
     let on_kcal = complete.iter().filter(|d| kcal_target.is_some_and(|t| (d["totals"]["kcal"].as_f64().unwrap_or(0.0) - t).abs() <= t * 0.1)).count();
@@ -455,28 +460,35 @@ pub fn report(db: &Connection, days: i64) -> Result<Value, String> {
         .filter(|n| !limits.contains(&n.key) && !matches!(n.key, "kcal" | "protein" | "carbs" | "fat" | "water"))
         .filter_map(|n| {
             let target = targets[n.key].as_f64().filter(|t| *t > 0.0)?;
-            let average = averages.get(n.key).and_then(Value::as_f64)?;
-            Some(json!({"key": n.key, "name": n.name, "unit": n.unit, "avg": average, "target": target, "pct": (average / target * 100.0).round()}))
+            let average = averages.get(n.key).and_then(Value::as_f64).filter(|_| enough(n.key))?;
+            Some(json!({"key": n.key, "name": n.name, "unit": n.unit, "avg": average, "target": target, "pct": (average / target * 100.0).round(),
+                        "days": coverage[n.key]}))
         })
         .collect();
     weakest.sort_by(|a, b| a["pct"].as_f64().unwrap_or(0.0).total_cmp(&b["pct"].as_f64().unwrap_or(0.0)));
     weakest.truncate(6);
     let over: Vec<Value> = limits.iter().filter_map(|key| {
         let target = targets[*key].as_f64()?;
-        let average = averages.get(*key).and_then(Value::as_f64)?;
-        (average > target).then(|| json!({"key": key, "avg": average, "target": target}))
+        let average = averages.get(*key).and_then(Value::as_f64).filter(|_| enough(key))?;
+        (average > target).then(|| json!({"key": key, "avg": average, "target": target, "days": coverage[*key]}))
     }).collect();
     let half = complete.len() / 2;
     let trend = |key: &str| -> Value {
         if complete.len() < 4 { return Value::Null; }
-        let mean = |part: &[&Value]| part.iter().map(|d| d["totals"][key].as_f64().unwrap_or(0.0)).sum::<f64>() / part.len() as f64;
-        json!({"first_half": mean(&complete[..half]).round(), "second_half": mean(&complete[half..]).round()})
+        let mean = |part: &[&Value]| {
+            let known: Vec<f64> = part.iter().filter_map(|d| d["totals"][key].as_f64()).collect();
+            (!known.is_empty()).then(|| (known.iter().sum::<f64>() / known.len() as f64).round())
+        };
+        match (mean(&complete[..half]), mean(&complete[half..])) {
+            (Some(first), Some(second)) => json!({"first_half": first, "second_half": second}),
+            _ => Value::Null,
+        }
     };
     let weights: Vec<(String, f64)> = per_day.iter()
         .filter_map(|d| Some((d["day"].as_str()?.to_string(), d["health"]["weight_kg"].as_f64()?))).collect();
     let active: Vec<f64> = per_day.iter().filter_map(|d| d["health"]["active_kcal"].as_f64()).collect();
     Ok(json!({
-        "from": from, "to": today, "days": days, "logged_days": complete.len(), "includes_today": includes_today, "averages": averages, "targets": targets,
+        "from": from, "to": today, "days": days, "logged_days": complete.len(), "includes_today": includes_today, "averages": averages, "coverage": coverage, "targets": targets,
         "adherence": {"kcal_within_10pct": on_kcal, "protein_hit": on_protein, "of_days": complete.len()},
         "weakest": weakest, "over_limits": over, "trends": {"kcal": trend("kcal"), "protein": trend("protein")},
         "weight": {"first": weights.first().map(|w| json!({"day": w.0, "kg": w.1})), "last": weights.last().map(|w| json!({"day": w.0, "kg": w.1}))},
@@ -680,6 +692,34 @@ mod tests {
         assert_eq!(goals["targets"]["protein"], json!(180.0));
         let cleared = update_goals(&state, &json!({"plan": "maintain", "overrides": {"protein": null}})).unwrap();
         assert_eq!(cleared["targets"]["protein"], json!((116.1_f64 * 1.8).round()));
+    }
+
+    #[test]
+    fn report_averages_each_nutrient_over_the_days_that_have_it() {
+        let state = state();
+        let today = time::today();
+        let day = |back: i64| time::add_days(&today, -back).unwrap();
+        // Four logged days before today: iron is known on two of them, vitamin D on one.
+        let rows = [(1, json!({"kcal": 2000, "iron": 6})), (2, json!({"kcal": 2200, "iron": 10})), (3, json!({"kcal": 1800})),
+                    (4, json!({"kcal": 2000, "vit_d": 1}))];
+        {
+            let db = state.lock();
+            for (back, nutrients) in rows {
+                store::apply(&db, "entries", "upsert", &json!({"id": format!("e{back}"), "day": day(back), "name": "Meal",
+                                                               "nutrients": nutrients, "updated_at": time::now_ms()})).unwrap();
+            }
+        }
+        let r = report(&state.lock(), 7).unwrap();
+        assert_eq!(r["logged_days"], 4);
+        assert_eq!(r["averages"]["iron"], json!(8.0), "not (6 + 10) / 4");
+        assert_eq!(r["coverage"]["iron"], 2);
+        assert_eq!((r["averages"]["vit_d"].clone(), r["coverage"]["vit_d"].clone()), (json!(1.0), json!(1)));
+        assert_eq!(r["averages"]["kcal"], json!(2000.0));
+        let weakest: Vec<&str> = r["weakest"].as_array().unwrap().iter().filter_map(|w| w["key"].as_str()).collect();
+        assert!(weakest.contains(&"iron"), "{weakest:?}");
+        assert!(!weakest.contains(&"vit_d"), "one day of four isn't enough to rank: {weakest:?}");
+        let iron = r["weakest"].as_array().unwrap().iter().find(|w| w["key"] == "iron").unwrap();
+        assert_eq!(iron["days"], 2);
     }
 
     #[test]

@@ -524,13 +524,31 @@ fn format_report(r: &Value) -> String {
     let a = &r["averages"];
     let basis = if r["includes_today"] == true { "only today so far, which is partial" } else { "today is left out until it's over" };
     let mut out = format!("{} to {} · {} logged days ({basis})\n", r["from"].as_str().unwrap_or(""), r["to"].as_str().unwrap_or(""), r["logged_days"]);
-    out.push_str(&format!("average: {} kcal (target {}) · protein {} g ({}) · carbs {} g · fat {} g · fiber {} g\n",
-        num(get(a, "kcal")), num(get(t, "kcal")), num(get(a, "protein")), num(get(t, "protein")), num(get(a, "carbs")), num(get(a, "fat")), amount(get(a, "fiber"))));
+    // Averages are over the days with data for each nutrient; say so when that isn't every day.
+    let logged = r["logged_days"].as_u64().unwrap_or(0);
+    let days = |key: &str| match r["coverage"][key].as_u64() {
+        Some(n) if n < logged => format!(" ({n} of {logged} days)"),
+        _ => String::new(),
+    };
+    let avg = |key: &str, unit: &str, target: bool, show: fn(f64) -> String| {
+        let target = if target { format!(" (target {})", num(get(t, key))) } else { String::new() };
+        match a[key].as_f64() {
+            Some(x) => format!("{} {unit}{target}{}", show(x), days(key)),
+            None => format!("— {unit}{target}"),
+        }
+    };
+    out.push_str(&format!("average: {} · protein {} · carbs {} · fat {} · fiber {}\n", avg("kcal", "kcal", true, num),
+        avg("protein", "g", true, num), avg("carbs", "g", false, num), avg("fat", "g", false, num), avg("fiber", "g", false, amount)));
     let ad = &r["adherence"];
     out.push_str(&format!("adherence: kcal within 10% on {}/{} days · protein hit on {}/{} days\n", ad["kcal_within_10pct"], ad["of_days"], ad["protein_hit"], ad["of_days"]));
-    let weakest: Vec<String> = r["weakest"].as_array().cloned().unwrap_or_default().iter().map(|w| format!("{} {}%", w["name"].as_str().unwrap_or(""), num(get(w, "pct")))).collect();
+    let weakest: Vec<String> = r["weakest"].as_array().cloned().unwrap_or_default().iter().map(|w| {
+        format!("{} {} {} avg, {}% ({} of {logged} days)", w["key"].as_str().unwrap_or(""), amount(get(w, "avg")), w["unit"].as_str().unwrap_or(""),
+                num(get(w, "pct")), w["days"].as_u64().unwrap_or(logged))
+    }).collect();
     if !weakest.is_empty() { out.push_str(&format!("weakest: {}\n", weakest.join(" · "))); }
-    let over: Vec<String> = r["over_limits"].as_array().cloned().unwrap_or_default().iter().map(|w| format!("{} {} / {}", w["key"].as_str().unwrap_or(""), amount(get(w, "avg")), amount(get(w, "target")))).collect();
+    let over: Vec<String> = r["over_limits"].as_array().cloned().unwrap_or_default().iter().map(|w| {
+        format!("{} {} / {}{}", w["key"].as_str().unwrap_or(""), amount(get(w, "avg")), amount(get(w, "target")), days(w["key"].as_str().unwrap_or("")))
+    }).collect();
     if !over.is_empty() { out.push_str(&format!("over limits on average: {}\n", over.join(" · "))); }
     for key in ["kcal", "protein"] {
         let tr = &r["trends"][key];

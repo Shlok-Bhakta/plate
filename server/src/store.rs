@@ -207,11 +207,22 @@ pub fn apply_from(db: &Connection, table: &str, op: &str, row: &Value, origin: O
     if table == "goals" && id != "current" {
         return Err("the goals row is id \"current\"".to_string());
     }
+    // A write to a food merged into another (see merge_duplicate) lands on that food. The alias's
+    // tombstone keeps the merge time: anything not newer is the duplicate's creation again (a
+    // retry whose reply was lost), not an edit, so it changes nothing.
+    let mut merged_at = None;
     if table == "foods" {
-        id = resolve_alias(db, &id);
+        let original = resolve_alias(db, &id);
+        if original != id {
+            merged_at = Some(get(db, "foods", &id)?.filter(|r| r.deleted).map_or(i64::MIN, |r| r.updated_at));
+            id = original;
+        }
     }
     let now = time::now_ms();
     let updated_at = timestamp(&data, "updated_at", origin, now)?.unwrap_or(now);
+    if merged_at.is_some_and(|at| updated_at <= at) {
+        return Ok(Outcome { applied: false, id });
+    }
     for key in ["created_at", "logged_at"] {
         match timestamp(&data, key, origin, now)? {
             Some(ms) => data.insert(key.into(), json!(ms)),
@@ -259,6 +270,17 @@ pub fn apply_from(db: &Connection, table: &str, op: &str, row: &Value, origin: O
                 return Err("kind must be food, recipe or quick".to_string());
             }
             normalize_food(&mut value);
+            if merged_at.is_some() {
+                // An edit through the alias, not a re-creation: the food keeps its own identity.
+                if let (Some(e), Some(object)) = (&existing, value.as_object_mut()) {
+                    for key in ["created_at", "source_ref"] {
+                        match e.data.get(key) {
+                            Some(v) => object.insert(key.into(), v.clone()),
+                            None => object.remove(key),
+                        };
+                    }
+                }
+            }
             let source_ref = value["source_ref"].as_str().unwrap_or("").to_string();
             if existing.is_none() && !deleted && !source_ref.is_empty() {
                 if let Some(original) = food_by_source_ref(db, &source_ref).filter(|o| *o != id) {
@@ -600,6 +622,37 @@ mod tests {
         // Later writes to the alias land on the original.
         upsert(&db, "foods", json!({"id": "second", "name": "Banana", "source_ref": "fdc:173944", "updated_at": T + 4}));
         assert_eq!(live(&db, "foods", "first").unwrap().unwrap()["name"], "Banana");
+    }
+
+    #[test]
+    fn a_retried_duplicate_does_not_overwrite_the_food_it_merged_into() {
+        let db = db::memory();
+        let app = |op: &str, row: Value| apply_from(&db, "foods", op, &row, Origin::App).unwrap();
+        // A is customized after it was created; B duplicates it by source_ref and merges.
+        app("upsert", json!({"id": "a", "name": "Oats", "source_ref": "fdc:1", "created_at": T, "updated_at": T + 1,
+                             "serving": {"amount": 1, "unit": "cup", "grams": 80}, "nutrients": {"kcal": 300}}));
+        let b = json!({"id": "b", "name": "Oats, rolled", "source_ref": "fdc:1", "created_at": T + 5, "updated_at": T + 5,
+                       "serving": {"amount": 100, "unit": "g", "grams": 100}, "nutrients": {"kcal": 380}});
+        assert_eq!(app("upsert", b.clone()).id, "a");
+        let merged = live(&db, "foods", "a").unwrap().unwrap();
+        assert_eq!(merged["serving"]["grams"], json!(80));
+        // The reply was lost and the client sends B again, unchanged: a no-op that still maps B to A.
+        let version = db::version(&db);
+        let retry = app("upsert", b.clone());
+        assert_eq!((retry.applied, retry.id.as_str()), (false, "a"));
+        assert_eq!(live(&db, "foods", "a").unwrap().unwrap(), merged);
+        assert_eq!(db::version(&db), version);
+        assert!(!app("delete", json!({"id": "b", "updated_at": T + 5})).applied, "a replayed delete is a no-op too");
+        // A genuine later edit made through the alias applies to A, as an edit.
+        let mut edit = b.clone();
+        edit["name"] = json!("Oats, steel cut");
+        edit["source_ref"] = json!("fdc:2");
+        edit["updated_at"] = json!(T + 9);
+        let edited = app("upsert", edit);
+        assert_eq!((edited.applied, edited.id.as_str()), (true, "a"));
+        let a = live(&db, "foods", "a").unwrap().unwrap();
+        assert_eq!((a["name"].as_str(), a["source_ref"].as_str(), a["created_at"].as_i64()), (Some("Oats, steel cut"), Some("fdc:1"), Some(T)));
+        assert!(get(&db, "foods", "b").unwrap().unwrap().deleted, "the alias stays a tombstone");
     }
 
     #[test]
