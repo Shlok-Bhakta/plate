@@ -11,7 +11,7 @@ pub const USAGE: &str = "usage:
   food log \"name\" [--kcal N --protein N --carbs N --fat N ...] [--n key=val ...] [--meal M] [--date D] [--servings X] [--grams G] [--note T] [--brand B]
   food log --food <id|source_ref> [--servings X | --grams G] [--meal M] [--date D]
   food log --catalog <fdc id or query> --grams G [--meal M] [--date D]
-  food log --json < items.json      [{name, grams?, servings?, nutrients?, catalog?, food?, meal?, date?, note?}]
+  food log --json [--json-out] < items.json   [{name, grams?, servings?, nutrients?, catalog?, food?, meal?, date?, note?}]
   food entries [--date D | --from D --to D] [--json]
   food edit <entry-id> [--servings X] [--grams G] [--meal M] [--date D] [--name T] [--note T]
   food rm <entry-id>...
@@ -27,7 +27,7 @@ pub const USAGE: &str = "usage:
   food rotate-token [grace-hours] | food seed-usda | food serve
 Dates: YYYY-MM-DD, today, yesterday or -N. Meals: breakfast, lunch, dinner, snack.";
 
-const SWITCHES: &[&str] = &["json", "favorites", "off", "no-off"];
+const SWITCHES: &[&str] = &["json", "json-out", "favorites", "off", "no-off"];
 
 struct Args {
     positional: Vec<String>,
@@ -244,7 +244,10 @@ fn nutrient_flags(args: &Args) -> Result<Map<String, Value>, String> {
 }
 
 fn log(args: &Args) -> Result<(), String> {
-    let items = if args.has("json") && args.positional.is_empty() && !args.has("food") && !args.has("catalog") {
+    // `--json` with no name, --food or --catalog means the items come as JSON on stdin; then the
+    // reply is still the short summary unless --json-out asks for every entry and the whole day.
+    let batch = args.has("json") && args.positional.is_empty() && !args.has("food") && !args.has("catalog");
+    let items = if batch {
         match stdin_json()? {
             Value::Array(list) => list,
             single @ Value::Object(_) => vec![single],
@@ -273,17 +276,30 @@ fn log(args: &Args) -> Result<(), String> {
         vec![item]
     };
     let reply = call(json!({"cmd": "log", "items": items}))?;
-    if args.has("json") {
+    if args.has("json-out") || (args.has("json") && !batch) {
         print_json(&reply);
         return Ok(());
     }
-    for logged in reply["logged"].as_array().cloned().unwrap_or_default() {
-        let e = &logged["entry"];
-        let source = logged["matched"]["source_ref"].as_str().map(|r| format!(" ({r})")).unwrap_or_default();
-        println!("logged {}{source} to {}", entry_line(e), e["meal"].as_str().unwrap_or(""));
-    }
-    println!("{}", remaining_line(&reply["today"]));
+    print!("{}", format_logged(&reply, &items));
     Ok(())
+}
+
+/// One line per logged entry, with the catalog query beside the name it matched so a wrong match
+/// stands out, then the day's totals and what's left.
+fn format_logged(reply: &Value, items: &[Value]) -> String {
+    let mut out = String::new();
+    for (i, logged) in reply["logged"].as_array().cloned().unwrap_or_default().iter().enumerate() {
+        let e = &logged["entry"];
+        let mut source = logged["matched"]["source_ref"].as_str().map(str::to_string).unwrap_or_default();
+        if let Some(query) = items.get(i).and_then(|item| item["catalog"].as_str()).filter(|q| q.trim().trim_start_matches("fdc:").parse::<i64>().is_err()) {
+            source.push_str(&format!(", for {query:?}"));
+        }
+        let source = if source.is_empty() { String::new() } else { format!(" ({source})") };
+        out.push_str(&format!("logged {}{source} to {}\n", entry_line(e), e["meal"].as_str().unwrap_or("")));
+    }
+    out.push_str(&remaining_line(&reply["today"]));
+    out.push('\n');
+    out
 }
 
 fn food_command(args: &Args, json_out: bool) -> Result<(), String> {
@@ -588,5 +604,26 @@ mod tests {
         assert_eq!(num(-1000.0), "-1,000");
         assert_eq!(amount(1.26), "1.3");
         assert_eq!(weekday("2026-11-08"), "Sun");
+    }
+
+    #[test]
+    fn batch_log_prints_a_summary() {
+        let reply = json!({
+            "logged": [
+                {"entry": {"id": "0123456789ab", "name": "Rice, white, cooked, no added fat", "grams": 200, "servings": 1.6,
+                           "serving_label": "cup", "meal": "dinner", "nutrients": {"kcal": 260, "protein": 5.4}},
+                 "matched": {"source_ref": "fdc:2708408"}},
+                {"entry": {"id": "abcdef012345", "name": "Salsa verde", "grams": 30, "meal": "dinner", "nutrients": {"kcal": 15}},
+                 "matched": {"source_ref": "agent:salsa-verde"}},
+            ],
+            "today": {"date": "2026-11-08", "targets": {"kcal": 2000, "protein": 150}, "totals": {"kcal": 275, "protein": 5.4}},
+        });
+        let items = vec![json!({"catalog": "rice white cooked", "grams": 200}), json!({"name": "Salsa verde"})];
+        let text = format_logged(&reply, &items);
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.starts_with("logged 01234567  Rice, white, cooked, no added fat · 200 g · 260 kcal · 5.4 g protein (fdc:2708408, for \"rice white cooked\") to dinner\n"), "{text}");
+        assert!(text.contains("logged abcdef01  Salsa verde · 30 g · 15 kcal · 0 g protein (agent:salsa-verde) to dinner"), "{text}");
+        assert!(text.ends_with("2026-11-08: 275 / 2,000 kcal (1,725 left) · protein 5 / 150 g (145 to go)\n"), "{text}");
+        assert!(Args::parse(&["--json".to_string(), "--json-out".to_string()]).unwrap().has("json-out"));
     }
 }

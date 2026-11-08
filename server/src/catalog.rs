@@ -35,13 +35,236 @@ pub fn finish(db: &Connection, sources: &Value) -> Result<Value, String> {
     Ok(summary)
 }
 
-fn fts_query(text: &str, joiner: &str, prefix: bool) -> Option<String> {
-    let words: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| format!("\"{}\"{}", w.to_lowercase(), if prefix { "*" } else { "" }))
+/// Ways of cooking. A query word from this list may match its near-synonyms, and may be dropped
+/// when nothing matches it ("oatmeal cooked" still finds "Oatmeal, NFS").
+const PREP: &[(&str, &[&str])] = &[
+    ("cooked", &["boiled", "steamed", "baked", "roasted", "broiled", "grilled", "prepared", "stewed"]),
+    ("steamed", &["boiled", "cooked"]),
+    ("boiled", &["cooked", "steamed"]),
+    ("grilled", &["broiled", "roasted"]),
+    ("broiled", &["grilled", "roasted", "baked"]),
+    ("roasted", &["baked", "broiled", "grilled"]),
+    ("baked", &["roasted", "broiled"]),
+    ("stewed", &["cooked"]),
+    ("braised", &["cooked"]),
+    ("microwaved", &["cooked"]),
+    ("dry", &["uncooked"]),
+    ("raw", &[]), ("fried", &[]), ("sauteed", &[]), ("poached", &[]), ("scrambled", &[]), ("toasted", &[]),
+    ("smoked", &[]), ("mashed", &[]),
+];
+
+const STOP: &[&str] = &["a", "an", "and", "of", "or", "the", "with", "in", "on"];
+const NEGATIONS: &[&str] = &["no", "not", "without", "non"];
+
+/// Words in a name that say it isn't the plain food: sauces, processing, dishes, fast food, baby food.
+const HEAVY: &[&str] = &[
+    "sauce", "gravy", "glutinous", "fast", "food", "foods", "babyfood", "baby", "infant", "toddler", "junior", "strained",
+    "canned", "restaurant", "school", "chain", "stuffed", "breaded", "battered", "coated", "candied", "sweetened",
+    "flavored", "dry", "mix", "powder", "dehydrated", "imitation", "substitute", "reduced", "low", "lite", "light",
+    "diet", "free", "concentrate", "salad", "soup", "sandwich", "casserole", "pudding", "cookie", "cookies", "bar",
+    "bars", "chips", "snack", "snacks", "beverage", "beverages", "dough", "filling", "frosted", "glazed", "syrup",
+    "meatless", "vegetarian", "roll", "rolls", "spread",
+];
+const MEDIUM: &[&str] = &["extra", "wheat", "gluten", "added", "vitamin", "fortified", "mixture"];
+/// Words that only describe the plain food more precisely.
+const LIGHT: &[&str] = &[
+    "regular", "plain", "enriched", "unenriched", "long", "grain", "whole", "fresh", "only", "boneless",
+    "skinless", "nfs", "ns", "as", "to", "type", "salt", "mature", "seeds", "crust", "thin", "thick", "topping",
+    "from", "of", "the", "prepared", "made", "home", "style", "drained", "ripe", "all", "purpose", "broiler", "broilers",
+    "fryer", "fryers", "quick", "form", "specified", "water", "cooked", "frozen", "fat",
+];
+/// What a name can leave out ("without salt", "skin not eaten") and still be the plain food.
+const OMITTABLE: &[&str] = &[
+    "sauce", "salt", "sugar", "skin", "eaten", "pulp", "fortified", "concentrate", "reconstituted", "added", "butter",
+    "oil", "margarine", "dressing", "bone", "fat", "vitamin", "seeds", "peel",
+];
+/// Group names that SR Legacy and FNDDS put first: "Fish, salmon", "Cheese, cheddar", "Beef, steak".
+const GROUPS: &[&str] = &[
+    "fish", "crustaceans", "mollusks", "nuts", "seeds", "spices", "cheese", "cereal", "cereals", "beef", "pork", "lamb",
+    "veal",
+];
+
+/// A rough root for plurals and verb endings, and which kind of ending it had: "bananas" and
+/// "banana" share one, and so do "grilled" and "grill", but "rolled" and "rolls" don't quite.
+fn root(word: &str) -> (String, u8) {
+    let mut w = word.to_lowercase();
+    let mut ending = 0;
+    if w.len() > 4 && w.ends_with("ies") {
+        w = format!("{}y", &w[..w.len() - 3]);
+        ending = 1;
+    } else {
+        for (suffix, kind) in [("ing", 2), ("ed", 2), ("es", 1), ("s", 1)] {
+            if w.len() >= suffix.len() + 3 && w.ends_with(suffix) && !(suffix == "s" && w.ends_with("ss")) {
+                w.truncate(w.len() - suffix.len());
+                ending = kind;
+                break;
+            }
+        }
+    }
+    if w.len() > 3 && w.ends_with('e') {
+        w.pop();
+    }
+    (w, ending)
+}
+
+fn tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+fn prep_synonyms(word: &str) -> Option<&'static [&'static str]> {
+    PREP.iter().find(|(w, _)| *w == word).map(|(_, s)| *s)
+}
+
+/// An FTS5 query that needs every word (a cooking word or one of its synonyms), or with " OR "
+/// any word, and the last word as a prefix when `prefix` is set. Words are quoted, so nothing in
+/// them is FTS syntax.
+fn fts_query(words: &[String], joiner: &str, prefix: bool) -> Option<String> {
+    let last = words.len().checked_sub(1)?;
+    let parts: Vec<String> = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let star = if prefix && i == last { "*" } else { "" };
+            match prep_synonyms(w).filter(|s| !s.is_empty() && joiner == " AND ") {
+                Some(synonyms) => {
+                    let mut group = vec![format!("\"{w}\"{star}")];
+                    group.extend(synonyms.iter().map(|s| format!("\"{s}\"")));
+                    format!("({})", group.join(" OR "))
+                }
+                None => format!("\"{w}\"{star}"),
+            }
+        })
         .collect();
-    (!words.is_empty()).then(|| words.join(joiner))
+    Some(parts.join(joiner))
+}
+
+/// What one name word the query didn't ask for costs.
+fn extra_cost(original: &str, word: &str, asks_cooked: bool, asks_raw: bool) -> f64 {
+    if original.chars().filter(char::is_ascii_uppercase).count() >= 2 && !matches!(word, "nfs" | "ns") {
+        2.5 // a brand: DIGIORNO, PIZZA HUT, McDONALD'S
+    } else if word.chars().any(|c| c.is_ascii_digit()) {
+        0.5
+    } else if prep_synonyms(word).is_some() && !matches!(word, "cooked" | "dry") {
+        // "raw" when a cooked food was asked for, or the other way round.
+        let conflict = if word == "raw" { asks_cooked } else { asks_raw };
+        // Unasked, "raw" is the plain form; "fried" or "smoked" is a different dish.
+        if conflict { 2.0 } else if asks_cooked { 1.0 } else if word == "raw" { 0.3 } else { 0.8 }
+    } else if HEAVY.contains(&word) {
+        2.5
+    } else if MEDIUM.contains(&word) {
+        1.5
+    } else if LIGHT.contains(&word) {
+        0.2
+    } else {
+        1.0
+    }
+}
+
+/// How far a catalog name is from the plain food the query asks for; lower is better. Every query
+/// word missing from the name costs a lot, and every word the name adds costs by kind: a sauce,
+/// a brand, fast food or "with ..." costs more than "raw" or "enriched", "without ..." or "no added
+/// fat" almost nothing, and words in the first segment ("Rice crackers") more than later ones.
+/// More comma segments cost a little, and survey (FNDDS) foods a little more than Foundation and
+/// SR Legacy, so a single ingredient comes from the lab data while a named dish, which only the
+/// survey has, still finds its survey food.
+fn distance(name: &str, dataset: &str, words: &[String]) -> f64 {
+    // "(Includes foods for USDA's Food Distribution Program)" says nothing about the food.
+    let mut plain = String::new();
+    let mut depth = 0;
+    for c in name.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            _ if depth == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    let roots: Vec<(String, u8)> = words.iter().map(|w| root(w)).collect();
+    let last = &words[words.len() - 1];
+    let asks_raw = words.iter().any(|w| matches!(w.as_str(), "raw" | "dry"));
+    let asks_cooked = !asks_raw && words.iter().any(|w| prep_synonyms(w).is_some());
+    let asks_negation = words.iter().any(|w| NEGATIONS.contains(&w.as_str()));
+    // How each query word was found: 0 itself, 1 a near form or prefix, 2 a cooking synonym.
+    let mut found: Vec<Option<u8>> = vec![None; words.len()];
+    let mut cost = 0.0;
+    let mut segments = 0;
+    for segment in plain.split(',') {
+        let originals: Vec<&str> = segment.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        if originals.is_empty() {
+            continue;
+        }
+        segments += 1;
+        let (mut negated, mut addition) = (false, false);
+        let alone = originals.len() == 1;
+        for (position, &original) in originals.iter().enumerate() {
+            let word = original.to_lowercase();
+            let head = segments == 1 && position == 0;
+            let (r, ending) = root(&word);
+            let hit = if let Some(i) = roots.iter().position(|(q, e)| *q == r && (*e == ending || *e == 0 || ending == 0)) {
+                Some((i, 0))
+            } else if let Some(i) = roots.iter().position(|(q, _)| *q == r) {
+                Some((i, 1))
+            } else if last.len() >= 2 && word.starts_with(last.as_str()) {
+                Some((words.len() - 1, 1))
+            } else {
+                words.iter().position(|q| prep_synonyms(q).is_some_and(|s| s.iter().any(|s| root(s).0 == r))).map(|i| (i, 2))
+            };
+            if NEGATIONS.contains(&word.as_str()) {
+                negated = true;
+                if let Some((i, _)) = hit.filter(|_| asks_negation) {
+                    found[i] = Some(0);
+                } else {
+                    cost += 0.1;
+                }
+                continue;
+            }
+            if word == "with" {
+                addition = true;
+            }
+            if matches!(word.as_str(), "with" | "and" | "or") {
+                cost += 0.1;
+                continue;
+            }
+            match hit {
+                // "Pizza, no cheese" is the opposite of what "pizza cheese" asks for.
+                Some(_) if negated && !asks_negation => cost += 4.0,
+                Some((i, kind)) => found[i] = Some(found[i].map_or(kind, |f| f.min(kind))),
+                None if negated => cost += if OMITTABLE.contains(&word.as_str()) || LIGHT.contains(&word.as_str()) { 0.15 } else { 1.5 },
+                None if head && alone && GROUPS.contains(&word.as_str()) => cost += 0.6,
+                // "meat only" is the plain cut; "meat topping" is not.
+                None if word == "meat" && originals.get(position + 1).is_some_and(|w| w.eq_ignore_ascii_case("only")) => cost += 0.2,
+                None => {
+                    let base = extra_cost(original, &word, asks_cooked, asks_raw);
+                    let base = if addition && matches!(word.as_str(), "water" | "salt") {
+                        0.3
+                    } else if addition {
+                        base.max(1.5)
+                    } else {
+                        base
+                    };
+                    // The first segment names the food: "Rice crackers" aren't rice.
+                    cost += if segments == 1 { base.max(1.0) * 2.0 } else { base };
+                    if head {
+                        cost += 1.5; // "Pepper, banana, raw" isn't a banana
+                    }
+                }
+            }
+        }
+    }
+    for (word, f) in words.iter().zip(&found) {
+        cost += match f {
+            Some(0) => 0.0,
+            Some(1) => 1.5,
+            Some(_) => 0.4,
+            None if prep_synonyms(word).is_some() => 1.0,
+            None => 4.0,
+        };
+    }
+    cost += 0.15 * (segments.max(1) - 1) as f64;
+    if dataset == "survey" {
+        cost += 0.4;
+    }
+    cost
 }
 
 fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<Value> {
@@ -55,37 +278,65 @@ fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<Value> {
     }))
 }
 
-/// Catalog rows for a text query, best first: every word matching whole (stemmed), then every word
-/// as a prefix, then any word. Within each, generic names ("Rice, white") and short names rank
-/// higher, and SR Legacy a little lower than the newer survey and Foundation sets.
+/// Catalog rows for a text query, best first. Candidates are the foods matching every word (a
+/// cooking word may match a synonym or be left out), else every word with the last as a prefix,
+/// else any word; then they are ordered by `distance`, so among foods that match, the plainest name
+/// wins: "rice white cooked" is "Rice, white, cooked, no added fat", not "..., glutinous".
 pub fn search(db: &Connection, text: &str, limit: usize) -> Result<Vec<Value>, String> {
+    const POOL: i64 = 300;
     let sql = "SELECT c.fdc_id, c.dataset, c.name, c.category, c.nutrients, c.portions FROM catalog_fts
                JOIN catalog c ON c.fdc_id = catalog_fts.rowid WHERE catalog_fts MATCH ?1
-               ORDER BY bm25(catalog_fts, 10.0, 1.0) + length(c.name) * 0.04
-                        + CASE WHEN lower(c.name) LIKE ?3 || ',%' OR lower(c.name) LIKE ?3 || 's,%' OR lower(c.name) LIKE ?3 || 'es,%' THEN -2.0
-                               WHEN lower(c.name) LIKE ?3 || '%' THEN -1.0 ELSE 0 END
-                        + CASE c.dataset WHEN 'sr_legacy' THEN 0.6 ELSE 0 END LIMIT ?2";
-    let first = text.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).unwrap_or("").to_lowercase();
-    let stem = first.trim_end_matches('s').replace(['%', '_'], "");
-    let mut found: Vec<Value> = Vec::new();
-    let mut names = std::collections::HashSet::new();
-    for (joiner, prefix) in [(" ", false), (" ", true), (" OR ", true)] {
-        let Some(query) = fts_query(text, joiner, prefix) else { return Ok(found) };
+               ORDER BY bm25(catalog_fts, 10.0, 1.0) + length(c.name) * 0.04 LIMIT ?2";
+    let all = tokens(text);
+    let kept: Vec<String> = all.iter().filter(|w| !STOP.contains(&w.as_str())).cloned().collect();
+    let words = if kept.is_empty() { all } else { kept };
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let core: Vec<String> = words.iter().filter(|w| prep_synonyms(w).is_none()).cloned().collect();
+    let mut queries = vec![fts_query(&words, " AND ", false)];
+    if !core.is_empty() && core.len() < words.len() {
+        queries.push(fts_query(&core, " AND ", false));
+    }
+    let mut pool: Vec<Value> = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut run = |query: Option<String>, pool: &mut Vec<Value>| -> Result<(), String> {
+        let Some(query) = query else { return Ok(()) };
         let mut statement = db.prepare_cached(sql).map_err(|e| e.to_string())?;
-        let rows = statement.query_map(params![query, (limit * 2) as i64, stem], row_to_item).map_err(|e| e.to_string())?;
+        let rows = statement.query_map(params![query, POOL], row_to_item).map_err(|e| e.to_string())?;
         for row in rows {
             let row = row.map_err(|e| e.to_string())?;
-            // Foundation repeats a name across releases; keep the first.
-            if names.insert(row["name"].as_str().unwrap_or("").to_lowercase()) {
-                found.push(row);
+            if ids.insert(row["fdc_id"].as_i64().unwrap_or(0)) {
+                pool.push(row);
             }
         }
-        if found.len() >= limit || (joiner == " " && prefix && !found.is_empty()) {
-            break;
-        }
+        Ok(())
+    };
+    for query in queries {
+        run(query, &mut pool)?;
     }
-    found.truncate(limit);
-    Ok(found)
+    if pool.len() < limit {
+        run(fts_query(&words, " AND ", true), &mut pool)?;
+    }
+    if pool.is_empty() && words.len() > 1 {
+        run(fts_query(&words, " OR ", true), &mut pool)?;
+    }
+    let mut scored: Vec<(f64, Value)> = pool
+        .into_iter()
+        .map(|row| (distance(row["name"].as_str().unwrap_or(""), row["dataset"].as_str().unwrap_or(""), &words), row))
+        .collect();
+    scored.sort_by(|(a, x), (b, y)| {
+        let len = |v: &Value| v["name"].as_str().map_or(0, str::len);
+        a.total_cmp(b).then(len(x).cmp(&len(y))).then(x["fdc_id"].as_i64().cmp(&y["fdc_id"].as_i64()))
+    });
+    // Foundation repeats a name across releases; keep the first.
+    let mut names = std::collections::HashSet::new();
+    Ok(scored
+        .into_iter()
+        .map(|(_, row)| row)
+        .filter(|row| names.insert(row["name"].as_str().unwrap_or("").to_lowercase()))
+        .take(limit)
+        .collect())
 }
 
 pub fn by_id(db: &Connection, fdc_id: i64) -> Result<Option<Value>, String> {
@@ -157,6 +408,173 @@ mod tests {
         ]).unwrap();
         finish(&db, &json!([])).unwrap();
         db
+    }
+
+    /// Real catalog names around each query, including the over-specific foods the old ranking
+    /// picked ("..., grilled with sauce, skin eaten", "Rice, white, cooked, glutinous").
+    const REAL: &[(i64, &str, &str)] = &[
+        (167737, "sr_legacy", "Oil, corn, peanut, and olive"),
+        (168054, "sr_legacy", "Fish, salmon, chum, dried (Alaska Native)"),
+        (168510, "sr_legacy", "Broccoli, cooked, boiled, drained, with salt"),
+        (168878, "sr_legacy", "Rice, white, long-grain, regular, enriched, cooked"),
+        (168880, "sr_legacy", "Rice, white, medium-grain, enriched, cooked"),
+        (168882, "sr_legacy", "Rice, white, short-grain, enriched, cooked"),
+        (168930, "sr_legacy", "Rice, white, medium-grain, cooked, unenriched"),
+        (168932, "sr_legacy", "Rice, white, short-grain, cooked, unenriched"),
+        (169392, "sr_legacy", "Broccoli, chinese, cooked"),
+        (169394, "sr_legacy", "Pepper, banana, raw"),
+        (169757, "sr_legacy", "Rice, white, long-grain, regular, unenriched, cooked without salt"),
+        (169904, "sr_legacy", "Eggs, scrambled, frozen mixture"),
+        (169967, "sr_legacy", "Broccoli, cooked, boiled, drained, without salt"),
+        (170317, "sr_legacy", "Pizza, cheese topping, regular crust, frozen, cooked"),
+        (170373, "sr_legacy", "Pizza, cheese topping, thin crust, frozen, cooked"),
+        (170382, "sr_legacy", "Broccoli raab, cooked"),
+        (170714, "sr_legacy", "Pizza, cheese topping, rising crust, frozen, cooked"),
+        (170845, "sr_legacy", "Cheese, mozzarella, whole milk"),
+        (170851, "sr_legacy", "Cheese, ricotta, whole milk"),
+        (171078, "sr_legacy", "Chicken, broilers or fryers, breast, meat only, cooked, fried"),
+        (171284, "sr_legacy", "Yogurt, plain, whole milk"),
+        (171413, "sr_legacy", "Oil, olive, salad or cooking"),
+        (171443, "sr_legacy", "Mayonnaise, reduced fat, with olive oil"),
+        (171477, "sr_legacy", "Chicken, broilers or fryers, breast, meat only, cooked, roasted"),
+        (171478, "sr_legacy", "Chicken, broilers or fryers, breast, meat only, cooked, stewed"),
+        (171534, "sr_legacy", "Chicken, broiler or fryers, breast, skinless, boneless, meat only, cooked, grilled"),
+        (172185, "sr_legacy", "Egg, whole, cooked, omelet"),
+        (172187, "sr_legacy", "Egg, whole, cooked, scrambled"),
+        (172188, "sr_legacy", "Egg, whole, dried"),
+        (172225, "sr_legacy", "Milk, buttermilk, fluid, whole"),
+        (172469, "sr_legacy", "Peanut butter, chunk style, without salt"),
+        (172470, "sr_legacy", "Peanut butter, smooth style, without salt"),
+        (172678, "sr_legacy", "Bread, oatmeal"),
+        (173423, "sr_legacy", "Egg, whole, cooked, fried"),
+        (173687, "sr_legacy", "Fish, salmon, chinook, smoked"),
+        (173734, "sr_legacy", "Beans, black, mature seeds, raw"),
+        (173735, "sr_legacy", "Beans, black, mature seeds, cooked, boiled, without salt"),
+        (173944, "sr_legacy", "Bananas, raw"),
+        (174265, "sr_legacy", "Peanut butter, chunk style, with salt"),
+        (174266, "sr_legacy", "Peanut butter, smooth style, with salt (Includes foods for USDA's Food Distribution Program)"),
+        (174294, "sr_legacy", "Peanut Butter, smooth (Includes foods for USDA's Food Distribution Program)"),
+        (175186, "sr_legacy", "Beans, black turtle, mature seeds, raw"),
+        (175187, "sr_legacy", "Beans, black turtle, mature seeds, cooked, boiled, without salt"),
+        (175237, "sr_legacy", "Beans, black, mature seeds, cooked, boiled, with salt"),
+        (324860, "foundation", "Peanut butter, smooth style, with salt"),
+        (790774, "foundation", "Bananas, overripe, raw"),
+        (790991, "foundation", "Bananas, ripe and slightly ripe, raw"),
+        (2259796, "foundation", "Cheese, feta, whole milk, crumbled"),
+        (2262072, "foundation", "Peanut butter, creamy"),
+        (2705385, "survey", "Milk, whole"),
+        (2705399, "survey", "Milk, evaporated, whole"),
+        (2705467, "survey", "Chocolate milk, whole"),
+        (2705660, "survey", "Banana split"),
+        (2705966, "survey", "Chicken breast, stewed, skin not eaten"),
+        (2705967, "survey", "Chicken breast, grilled without sauce, skin eaten"),
+        (2705968, "survey", "Chicken breast, grilled without sauce, skin not eaten"),
+        (2705969, "survey", "Chicken breast, grilled with sauce, skin eaten"),
+        (2705970, "survey", "Chicken breast, grilled with sauce, skin not eaten"),
+        (2705972, "survey", "Chicken breast, sauteed, skin not eaten"),
+        (2706245, "survey", "Fish, cod, steamed"),
+        (2706285, "survey", "Fish, salmon, NFS"),
+        (2706286, "survey", "Fish, salmon, baked or broiled"),
+        (2706287, "survey", "Fish, salmon, grilled"),
+        (2706288, "survey", "Fish, salmon, baked or broiled, coated"),
+        (2706289, "survey", "Fish, salmon, fried"),
+        (2706290, "survey", "Fish, salmon, steamed"),
+        (2706292, "survey", "Fish, salmon, smoked"),
+        (2706299, "survey", "Fish, bass, steamed"),
+        (2706353, "survey", "Oysters, steamed"),
+        (2707179, "survey", "Egg, creamed"),
+        (2707180, "survey", "Egg, Benedict"),
+        (2707181, "survey", "Egg, deviled"),
+        (2707205, "survey", "Egg omelet or scrambled egg, no added fat"),
+        (2707359, "survey", "Black beans, NFS"),
+        (2707361, "survey", "Black beans, from dried, no added fat"),
+        (2707366, "survey", "Black beans with meat"),
+        (2707395, "survey", "Black bean salad"),
+        (2707404, "survey", "Black bean sauce"),
+        (2707537, "survey", "Peanut butter"),
+        (2707543, "survey", "Peanut butter and jelly"),
+        (2707945, "survey", "Cookie, oatmeal"),
+        (2707946, "survey", "Cookie, oatmeal, with raisins"),
+        (2707986, "survey", "Cookie, oatmeal, reduced sugar"),
+        (2708016, "survey", "Pie, oatmeal"),
+        (2708380, "survey", "Oatmeal, NFS"),
+        (2708381, "survey", "Oatmeal, regular or quick, made with water, no added fat"),
+        (2708382, "survey", "Oatmeal, regular or quick, made with water, fat added"),
+        (2708383, "survey", "Oatmeal, regular or quick, made with milk, no added fat"),
+        (2708387, "survey", "Oatmeal, instant, plain, made with water, no added fat"),
+        (2708398, "survey", "Oatmeal, multigrain"),
+        (2708403, "survey", "Rice, white, cooked, NS as to fat"),
+        (2708404, "survey", "Rice, white, cooked, made with oil"),
+        (2708408, "survey", "Rice, white, cooked, no added fat"),
+        (2708422, "survey", "Rice, white, cooked, glutinous"),
+        (2708612, "survey", "Pizza, cheese, from frozen, thin crust"),
+        (2708613, "survey", "Pizza, cheese, from frozen, thick crust"),
+        (2708618, "survey", "Pizza, cheese, stuffed crust"),
+        (2708622, "survey", "Pizza, extra cheese, thin crust"),
+        (2708623, "survey", "Pizza, extra cheese, thick crust"),
+        (2708674, "survey", "Pizza, no cheese, thin crust"),
+        (2708675, "survey", "Pizza, no cheese, thick crust"),
+        (2708687, "survey", "Pizza, cheese, whole wheat thin crust"),
+        (2709224, "survey", "Banana, raw"),
+        (2709225, "survey", "Banana, baked"),
+        (2709342, "survey", "Banana nectar"),
+        (2709645, "survey", "Broccoli, fresh, cooked, no added fat"),
+        (2709646, "survey", "Broccoli, frozen, cooked, no added fat"),
+        (2709647, "survey", "Broccoli, NS as to form, cooked"),
+        (2710186, "survey", "Olive oil"),
+        (2710221, "survey", "Mayonnaise, reduced fat,  with olive oil"),
+        (2710792, "survey", "Broccoli, cooked, as ingredient"),
+        (2747652, "foundation", "Anchovies, canned in olive oil, with salt, drained"),
+    ];
+
+    #[test]
+    fn the_plainest_matching_name_wins() {
+        let db = db::memory();
+        let items: Vec<Value> = REAL
+            .iter()
+            .map(|(id, dataset, name)| json!({"fdc_id": id, "dataset": dataset, "name": name, "nutrients": {"kcal": 100}, "portions": []}))
+            .collect();
+        import(&db, &items).unwrap();
+        finish(&db, &json!([])).unwrap();
+        let cases: &[(&str, &[&str])] = &[
+            ("chicken breast grilled", &["Chicken breast, grilled without sauce, skin not eaten",
+                                         "Chicken, broilers or fryers, breast, meat only, cooked, roasted",
+                                         "Chicken, broiler or fryers, breast, skinless, boneless, meat only, cooked, grilled"]),
+            ("rice white cooked", &["Rice, white, cooked, no added fat", "Rice, white, cooked, NS as to fat",
+                                    "Rice, white, long-grain, regular, enriched, cooked"]),
+            ("rice white cooked no added fat", &["Rice, white, cooked, no added fat"]),
+            ("banana raw", &["Bananas, raw"]),
+            ("egg scrambled", &["Egg, whole, cooked, scrambled", "Egg omelet or scrambled egg, no added fat"]),
+            ("oatmeal cooked", &["Oatmeal, NFS", "Oatmeal, regular or quick, made with water, no added fat"]),
+            ("broccoli steamed", &["Broccoli, cooked, boiled, drained, without salt", "Broccoli, fresh, cooked, no added fat"]),
+            ("pizza cheese", &["Pizza, cheese topping, thin crust, frozen, cooked", "Pizza, cheese topping, regular crust, frozen, cooked",
+                               "Pizza, cheese, from frozen, thin crust"]),
+            ("salmon baked", &["Fish, salmon, baked or broiled"]),
+            ("black beans", &["Black beans, NFS", "Beans, black, mature seeds, cooked, boiled, without salt"]),
+            ("whole milk", &["Milk, whole", "Milk, whole, 3.25% milkfat, with added vitamin D"]),
+            ("peanut butter", &["Peanut butter", "Peanut butter, smooth style, with salt", "Peanut butter, creamy"]),
+            ("olive oil", &["Olive oil", "Oil, olive, salad or cooking"]),
+        ];
+        for (query, accepted) in cases {
+            let top: Vec<String> = search(&db, query, 3).unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect();
+            assert!(accepted.contains(&top[0].as_str()), "{query:?} picked {top:?}");
+        }
+    }
+
+    #[test]
+    fn distance_reads_qualifiers() {
+        let words = |q: &str| tokens(q);
+        let d = |name: &str, q: &str| distance(name, "sr_legacy", &words(q));
+        assert!(d("Pizza, cheese, thin crust", "pizza cheese") < d("Pizza, no cheese, thin crust", "pizza cheese"));
+        assert!(d("Chicken breast, grilled without sauce", "chicken breast grilled") < d("Chicken breast, grilled with sauce", "chicken breast grilled"));
+        assert!(d("Bananas, raw", "banana") < d("Pepper, banana, raw", "banana"));
+        assert!(d("Rice, cooked", "rice") < d("Rice crackers", "rice"));
+        assert!(d("Pizza, cheese", "pizza") < d("DIGIORNO Pizza, cheese", "pizza"));
+        assert!(d("Broccoli, cooked, boiled", "broccoli steamed") < d("Broccoli, raw", "broccoli steamed"));
+        assert_eq!(root("bananas").0, root("banana").0);
+        assert_eq!(root("rolled").0, root("rolls").0);
+        assert_ne!(root("rolled").1, root("rolls").1);
+        assert!(fts_query(&words("chicken grilled"), " AND ", true).unwrap().contains("(\"grilled\"* OR \"broiled\""));
     }
 
     #[test]

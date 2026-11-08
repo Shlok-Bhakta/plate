@@ -12,13 +12,13 @@ food today                      # totals vs goals, per meal, entry ids, micronut
 food log --catalog "banana raw" --grams 118
 ```
 
-Text output is for reading; add `--json` when you need fields. Dates are `YYYY-MM-DD`, `today`, `yesterday` or `-N`, in America/Chicago. `--meal` is `breakfast`, `lunch`, `dinner` or `snack`; if you leave it out it follows the clock (before 10:30 breakfast, before 15:00 lunch, before 21:00 dinner, then snack). If he says when he ate, pass `--meal` and `--date`.
+Text output is for reading; add `--json` when you need fields (for `food log`, where `--json` means the items come on stdin, that is `--json-out`). Dates are `YYYY-MM-DD`, `today`, `yesterday` or `-N`, in America/Chicago. `--meal` is `breakfast`, `lunch`, `dinner` or `snack`; if you leave it out it follows the clock (before 10:30 breakfast, before 15:00 lunch, before 21:00 dinner, then snack). If he says when he ate, pass `--meal` and `--date`.
 
 ## A meal photo
 
 1. **Name every item** on the plate, including drinks, sauces, dressings, oil and butter. They're where estimates usually go wrong.
 2. **Estimate grams honestly.** Use the plate (about 26 cm), utensils, his hand, the packaging and typical restaurant portions. Don't round down to be kind. If something is hidden or ambiguous (fried or grilled? whole milk or skim?), pick the likelier one and say which you picked.
-3. **Prefer the USDA catalog**, so the vitamins and minerals come from real data: `food search "chicken breast roasted" --no-off` to see what's there, then log `--catalog <query or fdc:ID> --grams G`. Check the matched name that `food log` prints; if it's wrong, `food rm` the entry and use a more specific query or the `fdc:` id.
+3. **Prefer the USDA catalog**, so the vitamins and minerals come from real data. A catalog query matches the plainest food that has all its words ("chicken breast grilled" is "Chicken breast, grilled without sauce, skin not eaten"), so name the food plainly and add a word only when it matters: "fried", "with skin", "canned", "fast food". `food search "chicken breast roasted" --no-off` shows the candidates; log `--catalog <query or fdc:ID> --grams G`, using the `fdc:` id when the top match isn't the one you want.
 4. **Otherwise, estimate the whole profile.** For restaurant dishes or anything the catalog lacks, log by name with your best estimate of everything you can reasonably judge, not just calories: `--kcal --protein --carbs --fat --fiber --sugar --sat_fat --sodium`, and more with `--n key=value`. Leave out what you can't judge; a missing key means unknown, which is better than a made-up zero. Nutrient flags are per serving and get multiplied by `--servings` (default 1), so for a whole plate give the totals and leave `--servings` alone. Add `--grams` for the eaten weight and `--note "from photo"`.
 5. **Log the meal in one call:**
    ```sh
@@ -28,8 +28,15 @@ Text output is for reading; add `--json` when you need fields. Dates are `YYYY-M
     {"name": "Chipotle salsa verde", "grams": 30, "nutrients": {"kcal": 15, "carbs": 3, "sodium": 260}, "meal": "dinner", "note": "from photo"}]
    EOF
    ```
-   Items take `catalog`, `food` (a saved food's id or `source_ref`) or `name` plus `nutrients`, and optionally `grams`, `servings`, `meal`, `date`, `note`, `brand`. The batch is all or nothing.
-6. **Confirm in one line**, then what's left: "Logged dinner: rice 200 g, chicken 150 g, salsa verde, about 640 kcal and 48 g protein. 1,320 kcal and 95 g protein left today." The CLI prints the remaining kcal and protein after each log.
+   Items take `catalog`, `food` (a saved food's id or `source_ref`) or `name` plus `nutrients`, and optionally `grams`, `servings`, `meal`, `date`, `note`, `brand`. The batch is all or nothing. It prints one line per item, then the day:
+   ```
+   logged 3f9a1c2e  Rice, white, cooked, no added fat · 200 g · 260 kcal · 5.4 g protein (fdc:2708408, for "rice white cooked no added fat") to dinner
+   ...
+   2026-11-08: 1,180 / 2,500 kcal (1,320 left) · protein 85 / 180 g (95 to go)
+   ```
+   Add `--json-out` only if you need the full entries and day as JSON (it's long).
+6. **Read every matched name** in those lines against what's on the plate. If one is wrong (a sauce, "glutinous", "fast food", "baby food", "canned", a different food, or a raw food for a cooked one), fix it straight away: `food rm <id>` and log that item again with a more specific query or the `fdc:` id from `food search`, or `food edit <id> --grams G` if only the amount is off. Don't leave a mismatch for him to find.
+7. **Confirm in one line**, then what's left: "Logged dinner: rice 200 g, chicken 150 g, salsa verde, about 640 kcal and 48 g protein. 1,320 kcal and 95 g protein left today." The last line of `food log` has the day's totals and what's left.
 
 A name-logged item is also saved as a food (`source_ref` `agent:<name>`), so he can log it again from the app in one tap. Logging the same name again updates that food to your latest estimate.
 
