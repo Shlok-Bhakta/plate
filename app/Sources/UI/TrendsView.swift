@@ -1,76 +1,246 @@
-// WAVE 2: replace with DESIGN 4.6 Trends (7/30/90-day range picker, calories, macros, protein streak,
-// weight trend, activity, weakest nutrients, nutrient map). `Router.trendsFocus` says which chart a
-// health tile asked for. This placeholder shows the last 7 days of calories.
+// DESIGN 4.6 Trends: a ScrollView of chart cards under a glass toolbar with the 7D / 30D / 90D range
+// picker. Calories, macros, protein (with the streak), weight trend, activity, the weakest nutrients and
+// the nutrient map. `Router.trendsFocus` (set by Today's health tiles) scrolls to the matching card.
+//
+// Debug: -PlateRange 7|30|90, -PlateTrendsFocus <card id>, -PlateTrendDetail <kind>, -PlateNutrient <key>.
 import Charts
 import SwiftUI
 
+enum TrendKind: String, Hashable, CaseIterable {
+    case calories, macros, protein, weight, activity
+    var title: String { rawValue.capitalizedFirst }
+}
+
+enum TrendsRoute: Hashable {
+    case detail(TrendKind)
+    case nutrients(day: String)
+}
+
+/// A nutrient page request: for one day (from Nutrients detail) or for the Trends range.
+struct NutrientPick: Identifiable, Hashable {
+    var key: String
+    var day: String?
+    var id: String { key + "|" + (day ?? "range") }
+}
+
 struct TrendsView: View {
     @Environment(Store.self) private var store
+    @Environment(Router.self) private var router
+    @AppStorage("trendsRange") private var rangeRaw = TrendRange.week.rawValue
+    @State private var activity: ActivityMode = .energy
+    @State private var path: [TrendsRoute] = []
+    @State private var pick: NutrientPick?
+    @State private var appliedDebug = false
 
-    private var days: [String] { (0..<7).reversed().map { Days.add(-$0, to: Days.today) } }
+    private var range: TrendRange { TrendRange(rawValue: rangeRaw) ?? .week }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: Space.l) {
-                    calories
-                    VStack(spacing: 8) {
-                        Image(systemName: "chart.xyaxis.line").font(.system(size: 36, weight: .light)).foregroundStyle(.tertiary)
-                        Text("Macros, protein, weight and nutrient trends arrive in the next build.")
-                            .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        NavigationStack(path: $path) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    let data = TrendData(store: store, range: range)
+                    VStack(spacing: Space.l) {
+                        CaloriesCard(data: data).id("calories")
+                        MacrosCard(data: data).id("macros")
+                        ProteinCard(data: data).id("protein")
+                        if store.hasHealth {
+                            WeightCard(data: data).id("weight")
+                            ActivityCard(data: data, mode: $activity).id("activity")
+                        }
+                        WeakestCard(data: data) { pick = NutrientPick(key: $0) }.id("nutrients")
+                        if range != .week {
+                            NutrientMapCard(data: data) { pick = NutrientPick(key: $0) }
+                                .id("map")
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        }
                     }
-                    .padding(.vertical, 32)
-                    .padding(.horizontal, 40)
+                    .padding(.horizontal, Space.l)
+                    .padding(.top, Space.s)
+                    .padding(.bottom, Space.xl)
                 }
-                .padding(.horizontal, Space.l)
+                .background(Palette.background)
+                .scrollEdgeEffectStyle(.hard, for: .top)
+                .navigationTitle("Trends")
+                .toolbar {
+                    ToolbarItem(placement: .principal) { RangePicker(rangeRaw: $rangeRaw) }
+                }
+                .navigationDestination(for: TrendsRoute.self) { route in
+                    switch route {
+                    case .detail(let kind): TrendDetailView(kind: kind, rangeRaw: $rangeRaw, activity: $activity)
+                    case .nutrients(let day): NutrientsView(day: day)
+                    }
+                }
+                .onChange(of: router.trendsFocus, initial: true) { _, focus in
+                    guard let focus else { return }
+                    scroll(to: focus, proxy)
+                }
+                .task { applyDebug(proxy) }
             }
-            .background(Palette.background)
-            .navigationTitle("Trends")
+        }
+        .sheet(item: $pick) { p in
+            NutrientSheet(key: p.key, day: p.day, range: range)
         }
     }
 
-    private var calories: some View {
-        let logged = days.filter { !store.summary(for: $0).isEmpty }
-        let avg = logged.isEmpty ? nil : logged.map { store.summary(for: $0).kcal }.reduce(0, +) / Double(logged.count)
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Calories").font(.headline)
-                Spacer()
-                Text("avg \(Fmt.kcal(avg))" + (store.goals?.kcal.map { " / \(Fmt.whole($0))" } ?? ""))
-                    .numberFont(17, .semibold, relativeTo: .headline)
-                    .foregroundStyle(.secondary)
-            }
-            Chart {
-                ForEach(logged, id: \.self) { d in
-                    BarMark(x: .value("Day", Days.weekdayLetter(d) + "\u{200B}" + d), y: .value("kcal", store.summary(for: d).kcal))
-                        .foregroundStyle(Palette.accent.opacity(d == Days.today ? 1 : 0.55))
-                        .clipShape(.rect(cornerRadius: 4))
+    /// Health tiles send "weight", "active" or "steps"; any card id also works.
+    private func scroll(to focus: String, _ proxy: ScrollViewProxy) {
+        let id: String
+        switch focus {
+        case "active": id = "activity"; activity = .energy
+        case "steps": id = "activity"; activity = .steps
+        default: id = focus
+        }
+        path = []
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            withAnimation(Motion.smooth) { proxy.scrollTo(id, anchor: .top) }
+            router.trendsFocus = nil
+        }
+    }
+
+    private func applyDebug(_ proxy: ScrollViewProxy) {
+        guard !appliedDebug else { return }
+        appliedDebug = true
+        let d = UserDefaults.standard
+        if let r = d.string(forKey: "PlateRange").flatMap(Int.init), TrendRange(rawValue: r) != nil { rangeRaw = r }
+        if let f = d.string(forKey: "PlateTrendsFocus") { scroll(to: f, proxy) }
+        if let k = d.string(forKey: "PlateTrendDetail").flatMap(TrendKind.init(rawValue:)) { path = [.detail(k)] }
+        if d.string(forKey: "PlateScreen") == "trends", let key = d.string(forKey: "PlateNutrient"), Nutrients.info(key) != nil {
+            pick = NutrientPick(key: key)
+        }
+    }
+}
+
+/// The 7D / 30D / 90D segmented control in the toolbar's principal slot. Changes animate (.smooth, 0.35 s).
+struct RangePicker: View {
+    @Binding var rangeRaw: Int
+    var body: some View {
+        Picker("Range", selection: $rangeRaw.animation(Motion.smooth)) {
+            ForEach(TrendRange.allCases) { Text($0.label).tag($0.rawValue) }
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 210)
+        .sensoryFeedback(.selection, trigger: rangeRaw)
+    }
+}
+
+// MARK: - Full-screen chart
+
+/// A card's chart at 320 pt plus a table of daily values (DESIGN 4.6: tapping a card header).
+struct TrendDetailView: View {
+    var kind: TrendKind
+    @Binding var rangeRaw: Int
+    @Binding var activity: ActivityMode
+    @Environment(Store.self) private var store
+
+    private var range: TrendRange { TrendRange(rawValue: rangeRaw) ?? .week }
+
+    var body: some View {
+        let data = TrendData(store: store, range: range)
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(kind.title).font(.title2.bold())
+                        Spacer(minLength: 8)
+                        HeaderValue(attributed: headline(data))
+                    }
+                    chart(data)
                 }
-                if let goal = store.goals?.kcal {
-                    RuleMark(y: .value("Goal", goal))
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                        .foregroundStyle(.secondary)
-                        .annotation(position: .top, alignment: .trailing) {
-                            Text("goal").font(.caption2).foregroundStyle(.secondary)
-                        }
-                }
+                .padding(.vertical, 8)
+            } footer: {
+                Text(footer(data)).monospacedDigit()
             }
-            .chartXAxis {
-                AxisMarks { v in
-                    AxisValueLabel {
-                        if let s = v.as(String.self) { Text(String(s.prefix(1))).font(.caption2).foregroundStyle(.tertiary) }
+            Section("Daily") {
+                let rows = data.days.reversed().compactMap { day in row(day, data).map { (day, $0) } }
+                if rows.isEmpty {
+                    Text("Nothing in this range yet").foregroundStyle(.secondary)
+                }
+                ForEach(rows, id: \.0) { day, value in
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(ChartDay.title(day))
+                        Spacer()
+                        Text(value).numberFont(17, relativeTo: .body).foregroundStyle(.secondary)
                     }
                 }
             }
-            .chartYAxis {
-                AxisMarks(values: .automatic(desiredCount: 3)) { _ in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)).foregroundStyle(Palette.separator)
-                    AxisValueLabel().font(.caption2).foregroundStyle(.tertiary)
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(kind.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) { RangePicker(rangeRaw: $rangeRaw) }
+            if kind == .activity {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Picker("Show", selection: $activity) {
+                            Text("Active energy").tag(ActivityMode.energy)
+                            Text("Steps").tag(ActivityMode.steps)
+                        }
+                    } label: { Image(systemName: "line.3.horizontal.decrease") }
                 }
             }
-            .chartYScale(domain: 0...max(store.goals?.kcal ?? 0, logged.map { store.summary(for: $0).kcal }.max() ?? 0, 1) * 1.1)
-            .frame(height: 180)
         }
-        .card()
+    }
+
+    @ViewBuilder private func chart(_ data: TrendData) -> some View {
+        switch kind {
+        case .calories: CaloriesChart(data: data, height: 320)
+        case .macros: MacroStackChart(data: data, height: 320)
+        case .protein: ProteinChart(data: data, height: 320)
+        case .weight: WeightChart(data: data, height: 320)
+        case .activity: ActivityChart(data: data, mode: activity, height: 320)
+        }
+    }
+
+    /// The key number for the range, as on the card.
+    private func headline(_ data: TrendData) -> AttributedString {
+        switch kind {
+        case .calories:
+            return avgText(Fmt.kcal(TrendMath.mean(data.logged.map(\.kcal))), data.goals?.kcal.map { " / \(Fmt.whole($0))" } ?? "")
+        case .protein:
+            let avg = TrendMath.mean(data.logged.map { $0.totals["protein"] })
+            return avgText(avg.map(Fmt.grams) ?? Fmt.missing, avg == nil ? "" : " g")
+        case .macros:
+            let s = TrendMath.macroSplit(data.summaries)
+            return avgText("P \(Int((s.protein * 100).rounded())) · C \(Int((s.carbs * 100).rounded())) · F \(Int((s.fat * 100).rounded()))", " %", prefix: "")
+        case .weight:
+            return avgText(data.weights.last.map { kgText($0.trend) } ?? Fmt.missing, " kg", prefix: "trend ")
+        case .activity:
+            let h = data.healthInRange
+            return activity == .energy
+                ? avgText(Fmt.kcal(TrendMath.mean(h.map(\.activeKcal))), " kcal")
+                : avgText(TrendMath.mean(h.map(\.steps)).map(Fmt.whole) ?? Fmt.missing, " steps")
+        }
+    }
+
+    private func footer(_ data: TrendData) -> String {
+        switch kind {
+        case .weight: return "Dots are weigh-ins; the line is a smoothed trend (exponential moving average) that evens out water swings."
+        case .activity: return "Active energy and steps come from Apple Health, one source per day."
+        default: return data.loggedLine + ". Days with nothing logged are left blank, not counted as zero."
+        }
+    }
+
+    private func row(_ day: String, _ data: TrendData) -> String? {
+        let s = data.summary(day)
+        switch kind {
+        case .calories:
+            guard let s, !s.isEmpty else { return nil }
+            return "\(Fmt.whole(s.kcal)) kcal"
+        case .protein:
+            guard let s, !s.isEmpty else { return nil }
+            return "\(Fmt.grams(s.totals["protein"] ?? 0)) g"
+        case .macros:
+            guard let s, !s.isEmpty else { return nil }
+            return zip(["P", "C", "F"], ["protein", "carbs", "fat"]).map { "\($0) \(Fmt.grams(s.totals[$1] ?? 0))" }
+                .joined(separator: "  ")
+        case .weight:
+            guard let p = data.weights.first(where: { $0.day == day }) else { return nil }
+            return "\(kgText(p.kg)) kg"
+        case .activity:
+            guard let h = data.health[day], h.activeKcal != nil || h.steps != nil else { return nil }
+            return "\(h.activeKcal.map(Fmt.whole) ?? Fmt.missing) kcal · \(h.steps.map(Fmt.whole) ?? Fmt.missing)"
+        }
     }
 }

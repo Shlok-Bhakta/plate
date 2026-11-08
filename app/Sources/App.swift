@@ -13,6 +13,13 @@
 //   -PlateToast YES           show a sample undo toast
 //   -PlateNoFocus YES         don't focus the Add sheet's search field
 //   -heroShowsEaten YES       start the hero in "eaten" mode
+//   -PlateRange 7|30|90       Trends range
+//   -PlateTrendsFocus <card>  scroll Trends to calories, macros, protein, weight, activity, nutrients or map
+//                             (also active and steps, as the health tiles send)
+//   -PlateTrendDetail <kind>  push a Trends chart full screen: calories, macros, protein, weight, activity
+//   -PlateNutrient <key>      open a nutrient's page (with -PlateScreen trends or nutrients)
+//   -PlateNutrientsScroll <key> scroll Nutrients detail to that nutrient's row
+//   -PlateSelectDaysAgo <n>   select the day n days back in every Trends chart (shows the callouts)
 import SwiftUI
 import UIKit
 

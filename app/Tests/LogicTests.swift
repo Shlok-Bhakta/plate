@@ -170,13 +170,85 @@ check(Days.meal(at: at(10, 29)) == .breakfast && Days.meal(at: at(10, 30)) == .l
 check(Fmt.trim(1.5) == "1.5" && Fmt.trim(2) == "2" && Fmt.servings(1.5) == "1½", "trim and fractions")
 check(Fmt.kcal(nil) == "–", "missing is an en dash")
 
+// MARK: Trends math
+
+check(TrendRange.week.days(endingAt: "2026-11-08") == ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05",
+                                                      "2026-11-06", "2026-11-07", "2026-11-08"], "7-day range, oldest first")
+check(TrendRange.quarter.days(endingAt: "2026-11-08").count == 90 && TrendRange.quarter.days(endingAt: "2026-11-08").first == "2026-08-11", "90-day range")
+check(near(TrendMath.mean([1, nil, 3]), 2) && TrendMath.mean([nil, nil]) == nil, "mean skips unknowns")
+
+func trendDay(_ d: String, _ n: [NutrientMap]) -> DaySummary {
+    DaySummary(day: d, entries: n.enumerated().map { i, m in var e = Entry(day: d, meal: .lunch, name: "x\(i)", nutrients: m); e.loggedAt = i; return e })
+}
+var tg = Goals()
+tg.targets = ["kcal": 2000, "protein": 150, "vit_d": 20, "potassium": 3400, "iron": 8, "fiber": 30, "sodium": 2300, "vit_c": 90]
+tg.limits = ["sodium"]
+let week = [
+    trendDay("2026-11-01", [["kcal": 2000, "protein": 100, "vit_d": 2, "potassium": 1700, "iron": 8, "sodium": 3000, "fiber": 30], ["kcal": 100]]),
+    trendDay("2026-11-02", []),
+    trendDay("2026-11-03", [["kcal": 1800, "protein": 160, "vit_d": 6, "potassium": 3400, "iron": 12, "sodium": 1500, "fiber": 15]]),
+    trendDay("2026-11-04", [["kcal": 1500, "protein": 120, "potassium": 1700, "iron": 4, "sodium": 2000, "fiber": 30, "vit_c": 10]]),
+]
+let vitD = TrendMath.average("vit_d", over: week, goals: tg)
+check(vitD?.daysWithData == 2 && near(vitD?.average, 4) && near(vitD?.fraction, 0.2) && vitD?.partialDays == 1,
+      "averages count only days with data, empty days and missing days don't drag them to zero")
+check(TrendMath.average("vit_c", over: week, goals: tg)?.daysWithData == 1 && TrendMath.average("zinc", over: week, goals: tg) == nil, "no target, no average")
+let weak = TrendMath.weakest(week, goals: tg, count: 3, minDays: 2)
+check(weak.map(\.key) == ["vit_d", "potassium", "fiber"], "weakest ranks by average % of target, skips 1-day data, macros and limits: \(weak.map(\.key))")
+check(!weak.contains { $0.key == "sodium" || $0.key == "protein" }, "limits and protein aren't weakest candidates")
+let lim = TrendMath.limits(week, goals: tg)
+check(lim.count == 1 && lim[0].key == "sodium" && lim[0].daysOver == 1 && near(lim[0].average, 6500.0 / 3), "limits average separately, counting days over")
+check([0.1, 0.25, 0.49, 0.5, 0.99, 1, 1.4].map(TrendMath.heatBucket) == [0, 1, 1, 2, 2, 3, 3], "heatmap buckets")
+let heat = TrendMath.heatmapKeys(week, goals: tg, count: 3)
+check(heat == ["vit_d", "potassium", "fiber"], "heatmap rows: most often below target, then lowest; no limits, macros or 1-day data: \(heat)")
+check(TrendMath.dayFraction(week[1], "vit_d", target: 20) == nil && TrendMath.dayFraction(week[3], "vit_d", target: 20) == nil
+      && near(TrendMath.dayFraction(week[2], "vit_d", target: 20), 0.3), "day fraction is nil without data")
+check(TrendMath.chunks(Array(1...10), size: 4) == [[1, 2], [3, 4, 5, 6], [7, 8, 9, 10]], "weeks end on the last day")
+let split = TrendMath.macroSplit(week)
+check(near(split.protein, 1) && near(split.fat, 0), "macro split without carbs or fat is all protein")
+let split2 = TrendMath.macroSplit([trendDay("2026-11-05", [["protein": 25, "carbs": 25]]), trendDay("2026-11-06", [["fat": 400.0 / 9]]), trendDay("2026-11-07", [])])
+check(near(split2.protein, 1.0 / 6) && near(split2.carbs, 1.0 / 6) && near(split2.fat, 2.0 / 3), "macro split weighs days by kcal: \(split2)")
+let wt = TrendMath.weightTrend([(day: "2026-11-03", kg: 72), (day: "2026-11-01", kg: 74), (day: "2026-11-02", kg: 73)])
+check(wt.map(\.day) == ["2026-11-01", "2026-11-02", "2026-11-03"] && near(wt[0].trend, 74) && near(wt[1].trend, 73.9)
+      && near(wt[2].trend, 73.71), "weight trend: sorted, EWMA seeded with the first weigh-in")
+check(near(NutritionMath.ewma([10, 20], alpha: 0.5).last, 15), "ewma alpha")
+
+// MARK: Nutrient detail
+
+var eggs1 = Entry(day: day, meal: .breakfast, foodID: "egg", name: "Eggs", nutrients: ["kcal": 180, "vit_d": 2, "sodium": 180])
+eggs1.loggedAt = 1
+var eggs2 = Entry(day: day, meal: .dinner, foodID: "egg", name: "Eggs", nutrients: ["kcal": 90, "vit_d": 1, "sodium": 90])
+eggs2.loggedAt = 5
+var salmon = Entry(day: day, meal: .lunch, foodID: "sal", name: "Salmon", nutrients: ["kcal": 280, "vit_d": 17, "sodium": 2400])
+salmon.loggedAt = 3
+var quick = Entry(day: day, meal: .snack, name: "Quick add", nutrients: ["kcal": 200, "protein": 10])
+quick.loggedAt = 4
+let detailDay = DaySummary(day: day, entries: [eggs1, eggs2, salmon, quick, water])
+let vd = detailDay.status("vit_d", goals: tg)
+check(near(vd.amount, 20) && vd.missing == 1 && vd.entryCount == 4 && vd.isPartial && vd.isMet && !vd.isOver, "partial data: ≥ amount with a missing count")
+let na = detailDay.status("sodium", goals: tg)
+check(na.isLimit && na.isOver && near(na.excess, 370) && !na.isMet, "a limit past its limit")
+let zn = detailDay.status("zinc", goals: tg)
+check(zn.amount == nil && zn.fraction == nil && !zn.isPartial, "unknown is not zero")
+var wg = Goals(); wg.waterMl = 2000
+check(near(detailDay.status("water", goals: wg).amount, 500) && near(detailDay.status("water", goals: wg).target, 2000), "water uses water entries and water_ml")
+check(detailDay.foodEntries.map(\.name) == ["Eggs", "Salmon", "Eggs", "Quick add"], "food entries in meal order")
+let src = TrendMath.topSources(detailDay.foodEntries, key: "vit_d")
+check(src.map(\.name) == ["Salmon", "Eggs"] && src[1].entries == 2 && near(src[1].amount, 3) && near(src[0].share, 0.85), "top sources grouped by food")
+check(TrendMath.topSources(detailDay.foodEntries, key: "zinc").isEmpty, "no sources for an unknown nutrient")
+let best = TrendMath.bestSources([Food(id: "a", name: "Salmon", nutrients: ["kcal": 280, "vit_d": 17]),
+                                  Food(id: "b", name: "Milk", nutrients: ["kcal": 122, "vit_d": 2.9]),
+                                  Food(id: "c", name: "Tea", nutrients: ["kcal": 2, "vit_d": 1]),
+                                  Food(id: "d", name: "Rice", nutrients: ["kcal": 205])], key: "vit_d")
+check(best.map(\.food.name) == ["Salmon", "Milk"] && near(best[0].per100kcal, 17.0 / 2.8), "best sources per 100 kcal skip near-zero kcal foods")
+
 // MARK: Demo fixture
 
 let demo = DemoData.database(today: "2026-11-08")
 let days = Set(demo.liveEntries.map(\.day))
-check(days.count >= 12 && days.contains("2026-11-08") && !days.contains("2026-10-30"), "about 14 days with one gap")
+check(days.count >= 70 && days.count <= 90 && days.contains("2026-11-08") && !days.contains("2026-10-30"), "90 days with gaps")
 check(DaySummary(day: "2026-11-07", entries: Array(demo.entries.values)).entries(.dinner).isEmpty == false, "yesterday has a dinner")
-check(demo.goals?.basis?.tdee != nil && demo.healthDays.count == 30 && demo.foods.values.contains { $0.kind == .recipe }, "goals, health days, recipes")
+check(demo.goals?.basis?.tdee != nil && demo.healthDays.count == 120 && demo.foods.values.contains { $0.kind == .recipe }, "goals, health days, recipes")
 
 print("\(checks - failures)/\(checks) checks passed")
 if failures > 0 { exit(1) }

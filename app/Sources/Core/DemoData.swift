@@ -1,5 +1,6 @@
-// A realistic, deterministic fixture for `-PlateDemo YES`: about 14 days of entries across meals with
-// micronutrients, auto goals with a basis, 30 health days, foods, recipes and a small search catalog.
+// A realistic, deterministic fixture for `-PlateDemo YES`: 90 days of entries across meals with
+// micronutrients (with gaps, light days and macro-only quick adds), auto goals with a basis, 120 health
+// days with a slow weight drift, foods, recipes and a small search catalog.
 import Foundation
 
 enum DemoData {
@@ -250,6 +251,39 @@ enum DemoData {
                 ml += amount
             }
         }
+        // Older history (wave 2 Trends): days 14 to 89 back, from its own generator so the recent two weeks
+        // above stay the same. A long weekend off, a few random gaps, light days, and macro-only quick adds
+        // (partial micronutrient data).
+        var hist = RNG(state: 2026)
+        for back in stride(from: 89, through: 14, by: -1) {
+            let day = Days.add(-back, to: today)
+            if (41...43).contains(back) || hist.chance(0.06) { continue }
+            let light = hist.chance(0.12)
+            if !light {
+                let b = breakfasts[Int(hist.range(0, Double(breakfasts.count)))]
+                for (id, s) in b { out.append(log(id, s, .breakfast, day, hour: hist.range(7.5, 9.5))) }
+            }
+            let l = lunches[Int(hist.range(0, Double(lunches.count)))]
+            for (id, s) in l { out.append(log(id, s, .lunch, day, hour: hist.range(12, 13.5), source: "agent", note: "from photo")) }
+            if hist.chance(0.15) {
+                var q = Entry(day: day, meal: .dinner, name: "Dinner out", nutrients: ["kcal": hist.range(750, 1100).rounded(),
+                              "protein": hist.range(35, 60).rounded(), "carbs": hist.range(70, 110).rounded(),
+                              "fat": hist.range(25, 45).rounded()], source: "agent")
+                let start = Days.calendar.startOfDay(for: Days.date(day))
+                q.loggedAt = Int(start.addingTimeInterval(19.5 * 3600).timeIntervalSince1970 * 1000)
+                q.updatedAt = q.loggedAt
+                out.append(q)
+            } else {
+                let d = dinners[Int(hist.range(0, Double(dinners.count)))]
+                for (id, s) in d { out.append(log(id, s, .dinner, day, hour: hist.range(18.5, 20))) }
+            }
+            if !light && hist.chance(0.7) {
+                let s = snacks[Int(hist.range(0, Double(snacks.count)))]
+                for (id, n) in s { out.append(log(id, n, .snack, day, hour: hist.range(15, 16.5))) }
+            }
+        }
+        // A protein shake on the evenings of the last five days, so Trends has a streak to show.
+        for back in 1...5 { out.append(log("whey", 1, .snack, Days.add(-back, to: today), hour: 21)) }
         // The day before today always has a dinner, so "Copy yesterday's dinner" shows on today.
         let yesterday = Days.add(-1, to: today)
         if !out.contains(where: { $0.day == yesterday && $0.meal == .dinner }) {
@@ -271,13 +305,18 @@ enum DemoData {
     static func healthDays(today: String = Days.today) -> [HealthDay] {
         var rng = RNG(state: 7)
         var out: [HealthDay] = []
-        for back in stride(from: 29, through: 0, by: -1) {
+        for back in stride(from: 119, through: 0, by: -1) {
             let day = Days.add(-back, to: today)
-            let trend = 73.0 - Double(29 - back) * 0.03
-            let weight: Double? = rng.chance(0.8) || back == 0 ? (trend + rng.range(-0.35, 0.35) * 1).rounded(toPlaces: 1) : nil
+            // A slow cut: about 74.6 kg four months ago down to 72.1 today, with a plateau in the middle.
+            let t = Double(119 - back)
+            let trend = 74.6 - min(t, 50) * 0.022 - max(0, t - 70) * 0.0255
+            let travelling = (50...58).contains(back)
+            let weighed = back == 0 || (!travelling && rng.chance(0.72))
+            let weight: Double? = weighed ? (trend + rng.range(-0.4, 0.4)).rounded(toPlaces: 1) : nil
+            let watchOff = back == 12 || back == 33
             var h = HealthDay(day: day, weightKg: back == 0 ? 72.1 : weight,
-                              activeKcal: back == 0 ? 540 : rng.range(320, 720).rounded(),
-                              basalKcal: 1700, steps: back == 0 ? 9123 : rng.range(4800, 13500).rounded(),
+                              activeKcal: back == 0 ? 540 : (watchOff ? nil : rng.range(320, 720).rounded()),
+                              basalKcal: 1700, steps: back == 0 ? 9123 : (watchOff ? nil : rng.range(4800, 13500).rounded()),
                               exerciseMin: rng.range(10, 60).rounded())
             h.updatedAt = nowMs()
             out.append(h)

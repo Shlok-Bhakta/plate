@@ -262,3 +262,204 @@ struct DaySummary: Sendable, Equatable {
         }
     }
 }
+
+// MARK: - Trends and nutrient detail (wave 2)
+
+/// A Trends range in days (DESIGN 4.6).
+enum TrendRange: Int, CaseIterable, Identifiable, Hashable, Sendable {
+    case week = 7, month = 30, quarter = 90
+    var id: Int { rawValue }
+    var label: String { "\(rawValue)D" }
+    /// Day keys oldest first, ending on `end`.
+    func days(endingAt end: String) -> [String] { (0..<rawValue).reversed().map { Days.add(-$0, to: end) } }
+}
+
+/// One nutrient averaged over a range, counting only days that have data for it.
+struct NutrientAverage: Sendable, Equatable {
+    var key: String
+    /// Mean daily amount over `daysWithData`.
+    var average: Double
+    var target: Double
+    var daysWithData: Int
+    /// Days whose amount passed the target (for limits: days over the limit).
+    var daysOver: Int
+    /// Days where some entries lacked the nutrient (the average is then a minimum).
+    var partialDays: Int
+    var fraction: Double { target > 0 ? average / target : 0 }
+    var percent: Int { Int((fraction * 100).rounded()) }
+}
+
+/// One food's contribution to a nutrient, for "Today's sources".
+struct NutrientSource: Sendable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var foodID: String?
+    var amount: Double
+    /// Share of the known total, 0...1.
+    var share: Double
+    var entries: Int
+}
+
+/// Where a nutrient row stands for one day (DESIGN 4.7).
+struct NutrientStatus: Sendable, Equatable {
+    var key: String
+    /// nil when no entry has the nutrient (unknown, not zero).
+    var amount: Double?
+    var target: Double?
+    var isLimit: Bool
+    /// Food entries lacking the nutrient, out of `entryCount`.
+    var missing: Int
+    var entryCount: Int
+
+    var isPartial: Bool { amount != nil && missing > 0 }
+    var fraction: Double? { NutritionMath.fraction(amount, of: target) }
+    var percent: Int? { NutritionMath.percent(amount, of: target) }
+    var isOver: Bool { isLimit && (fraction ?? 0) > 1 }
+    var isMet: Bool { !isLimit && (fraction ?? 0) >= 1 }
+    /// Amount past a limit.
+    var excess: Double? { isOver ? (amount ?? 0) - (target ?? 0) : nil }
+}
+
+enum TrendMath {
+    /// Mean of the known values, or nil when there are none.
+    static func mean(_ values: [Double?]) -> Double? {
+        let known = values.compactMap { $0 }
+        return known.isEmpty ? nil : known.reduce(0, +) / Double(known.count)
+    }
+
+    /// Nutrients that sit on Trends' and Today's insight lists: no energy, big macros or water.
+    static let insightSkip: Set<String> = ["kcal", "protein", "carbs", "fat", "water"]
+
+    /// Average of `key` over the days with any data for it, or nil without a target or data.
+    static func average(_ key: String, over summaries: [DaySummary], goals: Goals) -> NutrientAverage? {
+        guard let target = goals.target(key) else { return nil }
+        let withData = summaries.filter { !$0.isEmpty && ($0.coverage[key] ?? 0) > 0 }
+        guard !withData.isEmpty else { return nil }
+        let amounts = withData.map { $0.totals[key] ?? 0 }
+        return NutrientAverage(key: key, average: amounts.reduce(0, +) / Double(amounts.count), target: target,
+                               daysWithData: withData.count, daysOver: amounts.filter { $0 > target }.count,
+                               partialDays: withData.filter { $0.isPartial(key) }.count)
+    }
+
+    /// DESIGN 4.6 "Weakest nutrients": the lowest target nutrients by average % of target, limits excluded,
+    /// needing data on at least `minDays` days (or on every logged day, when fewer were logged).
+    static func weakest(_ summaries: [DaySummary], goals: Goals, count: Int = 5, minDays: Int = 2) -> [NutrientAverage] {
+        let logged = summaries.filter { !$0.isEmpty }.count
+        let need = max(1, min(minDays, logged))
+        return Nutrients.all.compactMap { info -> NutrientAverage? in
+            guard !insightSkip.contains(info.key), !goals.isLimit(info.key),
+                  let a = average(info.key, over: summaries, goals: goals), a.daysWithData >= need else { return nil }
+            return a
+        }
+        .sorted { ($0.fraction, $0.key) < ($1.fraction, $1.key) }
+        .prefix(count).map { $0 }
+    }
+
+    /// The limit nutrients (sodium, saturated fat, …) averaged against their limits, in the goals' order.
+    static func limits(_ summaries: [DaySummary], goals: Goals) -> [NutrientAverage] {
+        goals.limits.compactMap { average($0, over: summaries, goals: goals) }
+    }
+
+    /// DESIGN 4.6 nutrient map buckets: 0 below 25%, 1 below 50%, 2 below 100%, 3 at or past the target.
+    static func heatBucket(_ fraction: Double) -> Int {
+        fraction < 0.25 ? 0 : fraction < 0.5 ? 1 : fraction < 1 ? 2 : 3
+    }
+
+    /// Rows for the nutrient map: target nutrients (not limits) most often below target, by the share of
+    /// days with data that fell short, then by the lower average. A nutrient needs data on `minCoverage` of
+    /// the logged days (and at least two), so rows aren't mostly empty cells.
+    static func heatmapKeys(_ summaries: [DaySummary], goals: Goals, count: Int = 12, minCoverage: Double = 0.4) -> [String] {
+        let logged = summaries.filter { !$0.isEmpty }.count
+        let need = max(2, Int((Double(logged) * minCoverage).rounded(.up)))
+        let scored = Nutrients.all.compactMap { info -> (key: String, short: Double, frac: Double)? in
+            guard !insightSkip.contains(info.key), !goals.isLimit(info.key), let target = goals.target(info.key) else { return nil }
+            let withData = summaries.filter { !$0.isEmpty && ($0.coverage[info.key] ?? 0) > 0 }
+            guard withData.count >= min(need, max(logged, 1)) else { return nil }
+            let below = withData.filter { ($0.totals[info.key] ?? 0) < target }.count
+            let frac = withData.map { ($0.totals[info.key] ?? 0) / target }.reduce(0, +) / Double(withData.count)
+            return (info.key, Double(below) / Double(withData.count), frac)
+        }
+        return scored.sorted { a, b in a.short != b.short ? a.short > b.short : (a.frac, a.key) < (b.frac, b.key) }
+            .prefix(count).map(\.key)
+    }
+
+    /// The fraction of target for one day, or nil when the day has no data for the nutrient.
+    static func dayFraction(_ summary: DaySummary, _ key: String, target: Double) -> Double? {
+        guard !summary.isEmpty, (summary.coverage[key] ?? 0) > 0, target > 0 else { return nil }
+        return (summary.totals[key] ?? 0) / target
+    }
+
+    /// Groups consecutive days into weeks ending on the last day (the 90-day nutrient map shows weeks).
+    static func chunks<T>(_ items: [T], size: Int) -> [[T]] {
+        guard size > 0, !items.isEmpty else { return [] }
+        var out: [[T]] = []
+        var end = items.count
+        while end > 0 {
+            out.insert(Array(items[max(0, end - size)..<end]), at: 0)
+            end -= size
+        }
+        return out
+    }
+
+    /// The weight trend (EWMA, alpha 0.1) over every weigh-in, oldest first, so a short range starts from
+    /// a trend seeded by earlier history.
+    static func weightTrend(_ points: [(day: String, kg: Double)], alpha: Double = 0.1) -> [(day: String, kg: Double, trend: Double)] {
+        let sorted = points.sorted { $0.day < $1.day }
+        let trend = NutritionMath.ewma(sorted.map(\.kg), alpha: alpha)
+        return zip(sorted, trend).map { (day: $0.0.day, kg: $0.0.kg, trend: $0.1) }
+    }
+
+    /// The average macro split over logged days, as shares of macro kcal (P×4, C×4, F×9).
+    static func macroSplit(_ summaries: [DaySummary]) -> (protein: Double, carbs: Double, fat: Double) {
+        NutritionMath.macroKcalShares(NutritionMath.sum(summaries.filter { !$0.isEmpty }.map(\.totals)))
+    }
+
+    /// Entries ranked by their contribution to `key`, grouped by food (or by name for quick entries).
+    static func topSources(_ entries: [Entry], key: String, limit: Int = 8) -> [NutrientSource] {
+        var groups: [String: NutrientSource] = [:]
+        var order: [String] = []
+        for e in entries where !e.deleted {
+            guard let v = e.nutrients[key], v > 0 else { continue }
+            let id = e.foodID ?? "n:" + e.name.lowercased()
+            if groups[id] == nil {
+                groups[id] = NutrientSource(id: id, name: e.name, foodID: e.foodID, amount: 0, share: 0, entries: 0)
+                order.append(id)
+            }
+            groups[id]!.amount += v
+            groups[id]!.entries += 1
+        }
+        let total = groups.values.map(\.amount).reduce(0, +)
+        return order.compactMap { groups[$0] }
+            .map { var s = $0; s.share = total > 0 ? s.amount / total : 0; return s }
+            .sorted { ($0.amount, $1.name) > ($1.amount, $0.name) }
+            .prefix(limit).map { $0 }
+    }
+
+    /// DESIGN 4.7 "Your best sources": own foods and recipes by amount of `key` per 100 kcal.
+    static func bestSources(_ foods: [Food], key: String, limit: Int = 8) -> [(food: Food, per100kcal: Double)] {
+        foods.compactMap { f -> (food: Food, per100kcal: Double)? in
+            guard !f.deleted, let amount = f.nutrients[key], amount > 0, let kcal = f.kcal, kcal >= 10 else { return nil }
+            return (f, amount / kcal * 100)
+        }
+        .sorted { ($0.per100kcal, $1.food.name) > ($1.per100kcal, $0.food.name) }
+        .prefix(limit).map { $0 }
+    }
+}
+
+extension DaySummary {
+    /// Every food entry of the day (water excluded), in meal order.
+    var foodEntries: [Entry] { Meal.allCases.flatMap { entries($0) } }
+
+    /// The DESIGN 4.7 row state for one nutrient. Water counts water entries; nothing else does.
+    func status(_ key: String, goals: Goals?) -> NutrientStatus {
+        if key == "water" {
+            let ml = totals["water"]
+            return NutrientStatus(key: key, amount: ml, target: goals?.target("water") ?? goals?.waterMl,
+                                  isLimit: false, missing: 0, entryCount: foodEntryCount)
+        }
+        let covered = coverage[key] ?? 0
+        return NutrientStatus(key: key, amount: covered > 0 ? (totals[key] ?? 0) : nil, target: goals?.target(key),
+                              isLimit: goals?.isLimit(key) ?? false, missing: max(0, foodEntryCount - covered),
+                              entryCount: foodEntryCount)
+    }
+}
