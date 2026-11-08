@@ -1,0 +1,442 @@
+// DESIGN 4.3 Food detail and serving picker: live preview, amount stepper and multiplier chips, unit
+// menu (serving, portions, grams, ounces), FDA-style nutrition label, and "Add to Lunch · 135 kcal".
+import SwiftUI
+
+struct FoodDetailView: View {
+    var food: Food
+    @Binding var meal: Meal
+    var day: String
+    var source = "app"
+    var onLogged: () -> Void
+
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var unit: AmountUnit = .serving
+    @State private var amount: Double = 1
+    @State private var savedID: String?
+    @State private var favoriteBounce = 0
+    @State private var sheet: FoodSheet?
+
+    private enum FoodSheet: Identifiable {
+        case edit(Food), copy(Food)
+        var id: String {
+            switch self { case .edit(let f): "e" + f.listID; case .copy(let f): "c" + f.listID }
+        }
+    }
+
+    private var current: Food { store.food(id: savedID ?? food.id) ?? food }
+    private var servings: Double { current.servings(amount: amount, unit: unit) }
+    private var scaled: NutrientMap { current.nutrients(servings: servings) }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                header
+                PreviewCard(nutrients: scaled)
+                AmountCard(food: current, unit: $unit, amount: $amount)
+                NutritionLabel(nutrients: scaled, servingText: servingText, goals: store.goals,
+                               knownCount: current.nutrients.count)
+            }
+            .padding(.horizontal, Space.l)
+            .padding(.top, 4)
+            .padding(.bottom, 24)
+        }
+        .background(Palette.background)
+        .scrollDismissesKeyboard(.interactively)
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) { addButton }
+        .toolbar { toolbar }
+        .sheet(item: $sheet) { s in
+            NavigationStack {
+                switch s {
+                case .edit(let f): CustomFoodForm(editing: f) { _ in sheet = nil }
+                case .copy(let f): CustomFoodForm(copying: f) { _ in sheet = nil }
+                }
+            }
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(current.name)
+                .scaledFont(22, .bold, relativeTo: .title2)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                if let brand = current.brand { Text(brand).foregroundStyle(.secondary) }
+                if let badge = sourceBadge {
+                    Text(badge)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(Palette.chip, in: Capsule())
+                }
+            }
+            .font(.subheadline)
+        }
+    }
+
+    private var sourceBadge: String? {
+        switch current.kind == .recipe ? "recipe" : current.source {
+        case "usda": "USDA"
+        case "off": "Open Food Facts"
+        case "custom": "My food"
+        case "agent": "Added by agent"
+        case "recipe": "Recipe"
+        default: nil
+        }
+    }
+
+    private var servingText: String {
+        let g = current.servingGrams.map { $0 * servings }
+        switch unit {
+        case .grams: return "\(Fmt.grams(amount)) g"
+        case .ounces: return "\(Fmt.trim(amount)) oz" + (g.map { " (\(Fmt.grams($0)) g)" } ?? "")
+        default:
+            let label = current.unitLabel(unit).replacingOccurrences(of: #" \([\d.,]+ ?g\)$"#, with: "", options: .regularExpression)
+            return "\(Fmt.servings(amount)) \(label)" + (g.map { " (\(Fmt.grams($0)) g)" } ?? "")
+        }
+    }
+
+    private var addButton: some View {
+        Button {
+            let e = Actions.log(current, servings: servings, meal: meal, day: day, source: source)
+            savedID = e.foodID
+            onLogged()
+        } label: {
+            Text("Add to \(meal.title) · \(Fmt.kcal(scaled["kcal"])) kcal")
+                .font(.headline)
+                .monospacedDigit()
+                .contentTransition(.numericText(value: scaled["kcal"] ?? 0))
+                .frame(maxWidth: .infinity, minHeight: 36)
+        }
+        .buttonStyle(.glassProminent)
+        .tint(Palette.accent)
+        .controlSize(.large)
+        .padding(.horizontal, Space.l)
+        .padding(.bottom, 8)
+        .disabled(servings <= 0)
+    }
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                let f = store.setFavorite(current, !current.favorite)
+                savedID = f.id
+                favoriteBounce += 1
+                Haptics.light()
+            } label: {
+                Image(systemName: current.favorite ? "star.fill" : "star")
+                    .foregroundStyle(current.favorite ? Palette.accent : Color.primary)
+                    .symbolEffect(.bounce, value: favoriteBounce)
+            }
+            .accessibilityLabel(current.favorite ? "Unfavorite" : "Favorite")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                if current.source == "custom", current.id != nil {
+                    Button { sheet = .edit(current) } label: { Label("Edit food", systemImage: "pencil") }
+                }
+                Button { sheet = .copy(current) } label: { Label("Copy as new food", systemImage: "doc.on.doc") }
+                if let id = current.id, store.food(id: id) != nil {
+                    Divider()
+                    Button(role: .destructive) {
+                        store.deleteFood(id: id)
+                        dismiss()
+                    } label: { Label("Delete food", systemImage: "trash") }
+                }
+            } label: { Image(systemName: "ellipsis") }
+            .tint(.primary)
+            .accessibilityLabel("More")
+        }
+    }
+}
+
+/// The live preview: kcal, P/C/F/Fiber in macro inks, and a stacked kcal-share bar.
+struct PreviewCard: View {
+    var nutrients: NutrientMap
+
+    var body: some View {
+        let kcal = nutrients["kcal"] ?? 0
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(Fmt.whole(kcal))
+                    .numberFont(34, .bold, relativeTo: .largeTitle)
+                    .contentTransition(.numericText(value: kcal))
+                Text("kcal").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 14) {
+                macro("P", "protein")
+                macro("C", "carbs")
+                macro("F", "fat")
+                macro("Fiber", "fiber")
+            }
+            StackedMacroBar(nutrients: nutrients)
+        }
+        .card()
+        .animation(.snappy, value: kcal)
+    }
+
+    private func macro(_ letter: String, _ key: String) -> some View {
+        HStack(spacing: 3) {
+            Text(letter).foregroundStyle(Palette.ink(key)).fontWeight(.semibold)
+            Text(nutrients[key].map { "\(Fmt.grams($0)) g" } ?? Fmt.missing)
+                .contentTransition(.numericText(value: nutrients[key] ?? 0))
+        }
+        .numberFont(15, .medium, relativeTo: .subheadline)
+        .lineLimit(1)
+    }
+}
+
+/// Each macro's share of kcal (P × 4, C × 4, F × 9), 6 pt tall with 2 pt gaps.
+struct StackedMacroBar: View {
+    var nutrients: NutrientMap
+    var body: some View {
+        let s = NutritionMath.macroKcalShares(nutrients)
+        GeometryReader { g in
+            let parts = [(s.protein, Palette.protein), (s.carbs, Palette.carbs), (s.fat, Palette.fat)].filter { $0.0 > 0 }
+            let gaps = CGFloat(max(0, parts.count - 1)) * 2
+            HStack(spacing: 2) {
+                if parts.isEmpty {
+                    Capsule().fill(Palette.track)
+                } else {
+                    ForEach(Array(parts.enumerated()), id: \.offset) { _, p in
+                        Capsule().fill(p.1).frame(width: max(3, (g.size.width - gaps) * p.0))
+                    }
+                }
+            }
+        }
+        .frame(height: 6)
+        .animation(.snappy, value: s.protein)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Amount stepper (±0.25 servings or ±5 g), multiplier chips, and the unit menu.
+struct AmountCard: View {
+    var food: Food
+    @Binding var unit: AmountUnit
+    @Binding var amount: Double
+    @State private var typing = false
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private var step: Double {
+        switch unit { case .grams: 5; case .ounces: 0.5; default: 0.25 }
+    }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            HStack {
+                Text("Amount").font(.body)
+                Spacer()
+                stepper
+            }
+            if unit != .grams && unit != .ounces {
+                HStack(spacing: 8) {
+                    ForEach([0.5, 1, 1.5, 2, 3], id: \.self) { m in
+                        let selected = abs(amount - m) < 0.001
+                        Button {
+                            withAnimation(.snappy) { amount = m }
+                            Haptics.selection()
+                        } label: {
+                            Text(Fmt.servings(m))
+                                .numberFont(15, .semibold, relativeTo: .subheadline)
+                                .foregroundStyle(selected ? Color.white : Color.primary)
+                                .frame(maxWidth: .infinity, minHeight: Space.chipHeight)
+                                .background(selected ? Palette.accent : Palette.chip, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(Fmt.trim(m)) times")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }
+            Divider()
+            HStack {
+                Text("Unit").font(.body)
+                Spacer()
+                Menu {
+                    ForEach(food.amountUnits, id: \.self) { u in
+                        Button(food.unitLabel(u)) { change(to: u) }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(food.unitLabel(unit)).lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(Palette.accentInk)
+                }
+            }
+        }
+        .card()
+    }
+
+    private var stepper: some View {
+        HStack(spacing: 4) {
+            stepButton("minus") { amount = max(step, ((amount - step) / step).rounded() * step) }
+                .disabled(amount <= step)
+            Group {
+                if typing {
+                    TextField("", text: $text)
+                        .keyboardType(.decimalPad)
+                        .focused($focused)
+                        .multilineTextAlignment(.center)
+                        .onSubmit(commit)
+                        .onChange(of: focused) { _, f in if !f { commit() } }
+                } else {
+                    Text(unit == .grams ? Fmt.whole(amount) : Fmt.trim(amount))
+                        .contentTransition(.numericText(value: amount))
+                        .onTapGesture {
+                            text = Fmt.trim(amount)
+                            typing = true
+                            focused = true
+                        }
+                }
+            }
+            .numberFont(20, .semibold, relativeTo: .title3)
+            .frame(minWidth: 64)
+            stepButton("plus") { amount = ((amount + step) / step).rounded() * step }
+        }
+        .sensoryFeedback(.selection, trigger: amount)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Amount")
+        .accessibilityValue("\(Fmt.trim(amount)) \(food.unitLabel(unit))")
+        .accessibilityAdjustableAction { dir in
+            switch dir {
+            case .increment: amount += step
+            case .decrement: amount = max(step, amount - step)
+            default: break
+            }
+        }
+    }
+
+    private func stepButton(_ symbol: String, action: @escaping () -> Void) -> some View {
+        Button { withAnimation(.snappy) { action() } } label: {
+            Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
+                .frame(width: 44, height: 36)
+                .background(Palette.chip, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func commit() {
+        if let v = Double(text.replacingOccurrences(of: ",", with: ".")), v > 0 {
+            withAnimation(.snappy) { amount = v }
+        }
+        typing = false
+    }
+
+    private func change(to new: AmountUnit) {
+        guard new != unit else { return }
+        let servings = food.servings(amount: amount, unit: unit)
+        var next = food.amount(servings: servings, in: new)
+        if new == .grams { next = next.rounded() } else { next = (next * 100).rounded() / 100 }
+        withAnimation(.snappy) {
+            unit = new
+            amount = max(next, new == .grams ? 1 : 0.05)
+        }
+    }
+}
+
+/// The FDA-style label (DESIGN 4.3): % of the user's own goals, "–" for unknown, expandable.
+struct NutritionLabel: View {
+    var nutrients: NutrientMap
+    var servingText: String
+    var goals: Goals?
+    var knownCount: Int
+    @State private var showAll = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Nutrition Facts").font(.system(size: 28, weight: .black)).padding(.bottom, 2)
+            Text(servingText).font(.subheadline).monospacedDigit().padding(.bottom, 4)
+            rule(8)
+            HStack(alignment: .firstTextBaseline) {
+                Text("Calories").font(.system(size: 22, weight: .black))
+                Spacer()
+                Text(Fmt.kcal(nutrients["kcal"])).font(.system(size: 28, weight: .black)).monospacedDigit()
+                    .contentTransition(.numericText(value: nutrients["kcal"] ?? 0))
+            }
+            rule(4)
+            HStack { Spacer(); Text("% of goal").font(.footnote.weight(.bold)) }.padding(.vertical, 3)
+            rule(1)
+            ForEach(Nutrients.labelOrder, id: \.key) { row in
+                line(row.key, indent: row.indent)
+                rule(1)
+            }
+            if showAll {
+                ForEach(Nutrients.detailSections, id: \.group) { section in
+                    let keys = section.keys.filter { k in k != "kcal" && !Nutrients.labelOrder.contains { $0.key == k } }
+                    if !keys.isEmpty {
+                        HStack(spacing: 6) {
+                            GroupDot(color: Palette.group(section.group))
+                            Text(section.group.title).font(.subheadline.weight(.bold))
+                        }
+                        .padding(.top, 10).padding(.bottom, 4)
+                        rule(1)
+                        ForEach(keys, id: \.self) { k in
+                            line(k, indent: false)
+                            rule(1)
+                        }
+                    }
+                }
+            }
+            Button {
+                withAnimation(.smooth) { showAll.toggle() }
+            } label: {
+                HStack {
+                    Text(showAll ? "Show fewer" : "Show all nutrients (\(knownCount))")
+                    Spacer()
+                    Image(systemName: "chevron.down").rotationEffect(.degrees(showAll ? 180 : 0))
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Palette.accentInk)
+                .padding(.top, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(12)
+        .background(Palette.card, in: .rect(cornerRadius: Space.cardRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Space.cardRadius, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.85), lineWidth: 1.5)
+        }
+    }
+
+    private func rule(_ height: CGFloat) -> some View {
+        Rectangle().fill(Color.primary).frame(height: height)
+    }
+
+    private func line(_ key: String, indent: Bool) -> some View {
+        let info = Nutrients.info(key)
+        let value = nutrients[key]
+        let pct = NutritionMath.percent(value, of: goals?.target(key))
+        let name = labelName(key)
+        return HStack(spacing: 4) {
+            Text(name).fontWeight(indent ? .regular : .bold)
+            Text(value.map { "\(Fmt.amount($0, unit: info?.unit ?? "g")) \(info?.displayUnit ?? "")" } ?? Fmt.missing)
+                .foregroundStyle(value == nil ? .tertiary : .primary)
+            Spacer(minLength: 8)
+            if value != nil, let pct { Text("\(pct)%").fontWeight(.bold) }
+        }
+        .font(.system(size: 15))
+        .monospacedDigit()
+        .padding(.leading, indent ? 16 : 0)
+        .padding(.vertical, 4)
+    }
+
+    private func labelName(_ key: String) -> String {
+        switch key {
+        case "fat": "Total Fat"
+        case "sat_fat": "Saturated Fat"
+        case "trans_fat": "Trans Fat"
+        case "carbs": "Total Carbohydrate"
+        case "fiber": "Dietary Fiber"
+        case "sugar": "Total Sugars"
+        case "added_sugar": "Incl. Added Sugars"
+        default: Nutrients.info(key)?.name ?? key
+        }
+    }
+}

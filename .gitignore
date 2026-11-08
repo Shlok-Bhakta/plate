@@ -4,3 +4,6 @@ server/target/
 .gala/
 *.ipa
 .DS_Store
+# Plate app: secrets anywhere, local simulator builds.
+Secrets.swift
+app/build/
