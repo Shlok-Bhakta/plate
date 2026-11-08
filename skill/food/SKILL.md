@@ -35,7 +35,7 @@ A name-logged item is also saved as a food, so he can re-log it from the app in 
 
 - **Barcode:** `food barcode <digits>` checks his foods, then Open Food Facts, and saves what it finds (exit 2 means not found). Then `food log --food off:<digits>`. The data is crowd-sourced, so sanity-check it.
 - **Something he's had before:** `food search` lists his own foods first. `food suggest --meal lunch` shows what he usually has, plus yesterday's same meal.
-- **Fixing:** `food today` shows entry ids (8 characters is enough). Use `food edit <id>` (`--grams`, `--servings`, `--meal`, `--date`, `--name`, or nutrient flags) and `food rm <id>...`. Foods and recipes are under `food food …` and `food recipe add --json`; recipe components take `catalog` plus `grams`, or `food_id` plus `servings`.
+- **Fixing:** `food today` shows entry ids (8 characters is enough). Use `food edit <id>` (`--grams`, `--servings`, `--meal`, `--date`, `--name`, or nutrient flags) and `food rm <id>...`. Foods and recipes are under `food food …` and `food recipe add --json`; recipe components take `catalog` plus `grams`, or `food_id` plus `servings`. To edit a recipe, send its full row back (from `food query "SELECT data FROM foods WHERE id=…"`) with the same `id` to `food recipe add --json`; it updates in place. Recipes made from dry beans or grains are weighed dry, so log them by `servings` (a share of the pot), not cooked grams.
 
 ## Goals and reading
 
