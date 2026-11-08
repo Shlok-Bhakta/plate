@@ -1,0 +1,6 @@
+# The app's server token. Written by `food rotate-token`; never commit it.
+app/Secrets.swift
+server/target/
+.gala/
+*.ipa
+.DS_Store

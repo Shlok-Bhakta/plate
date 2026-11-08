@@ -1,0 +1,51 @@
+[Unit]
+Description=Plate: Shlok's food log, synced with the iPhone app, encrypted on the SSD
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/ssd
+
+[Service]
+User=health
+Group=health
+ExecStart=/usr/local/bin/food serve
+Environment=FOOD_DB=/mnt/ssd/personal-health/food/food.db
+Environment=FOOD_SOCKET=/run/personal-food/food.sock
+Environment=FOOD_LISTEN=127.0.0.1:18792
+Environment=FOOD_READER_UID=@READER_UID@
+LoadCredentialEncrypted=food-key:/etc/credstore.encrypted/personal-food-key.cred
+RuntimeDirectory=personal-food
+RuntimeDirectoryMode=0755
+Restart=always
+RestartSec=5
+UMask=0077
+
+# Same hardening as personal-health.service. Network out stays open for Open Food Facts.
+ProtectSystem=strict
+ReadWritePaths=/mnt/ssd/personal-health/food
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

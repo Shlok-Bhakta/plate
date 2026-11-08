@@ -1,0 +1,165 @@
+# Plate: spec and contract
+
+Plate is Shlok's food tracker. An agent on crabcake does most of the logging, usually from a meal photo, through the `food` CLI. The iPhone app is the fast place to look at today, type or scan something in, and see trends. It must look like an Apple Design Award app.
+
+**Prime directive: logging takes one or two steps.** Recents and favorites log in one tap. Search to log takes two. The agent can do anything the app can.
+
+## Pieces
+
+| Part | Where | What |
+|---|---|---|
+| `server/` | built and run on crabcake | `food`, one Rust binary. `food serve` is the service; every other subcommand is a CLI client of its Unix socket. |
+| `app/` | built on the Mac by Gala | **Plate**, a SwiftUI iPhone app (iOS 26+, Liquid Glass), built with plain `swiftc` like `~/Projects/personal-health/app` on crabcake. |
+| `skill/food/SKILL.md` | installed at `~/.agents/skills/food` on crabcake | Tells agents how to log food, including from photos, and how to read the data. |
+| `docs/DESIGN.md` | | The visual design spec for the app. |
+
+The Mac checkout (`/Volumes/BlenderBuild/Projects/food-tracker`) is the source of truth. The server code is copied to `crabcake:~/Projects/food-tracker/` with `rsync` (no `target/`) and built there with `cargo build --release`.
+
+## Server deployment (mirror personal-health)
+
+Follow `crabcake:~/Projects/personal-health/server` closely: `src/main.rs`, `src/socket.rs`, `src/db.rs`, `deploy/install.sh` and `deploy/personal-health.service`.
+
+- Binary `/usr/local/bin/food` (root-owned). Service `personal-food.service`, `User=health`, same hardening as `personal-health.service`. Network access out is needed, for Open Food Facts.
+- DB: SQLCipher at `/mnt/ssd/personal-health/food/food.db`. Directory `/mnt/ssd/personal-health/food` owned by `health:health` with mode 700. Key: a new 32-byte random key, sealed with `systemd-creds encrypt --with-key=host+tpm2 --name=food-key` to `/etc/credstore.encrypted/personal-food-key.cred`, and loaded with `LoadCredentialEncrypted=food-key:...`. The install script creates it once and is safe to rerun. **Never touch health.db or the health key.**
+- HTTP on `127.0.0.1:18792`, exposed to the tailnet with `tailscale serve --bg --https=8445 http://127.0.0.1:18792`, giving `https://crabcake.taildb44.ts.net:8445`. Don't change the existing serve entries.
+- Unix socket `/run/personal-food/food.sock`. It only answers root and uid 1000 (`crabcake`), checked with SO_PEERCRED. Unlike health's socket it can write, because agents log food through it.
+- App auth: `Authorization: Bearer <token>`, with tokens stored as SHA-256 hashes. `food rotate-token [grace-hours]` prints a new token. The app gets it from a gitignored `app/Secrets.swift`.
+- Health context: the service can't read health.db, and must not. Instead `food health-refresh`, run as `crabcake`, calls `health query ...` (see `~/.agents/skills/health/SKILL.md` for how to read it correctly, especially the deduplication and time zone rules), builds per-day rows plus a profile, and sends them over the socket. A user timer `personal-food-health.timer` runs it every 30 minutes. The service then recomputes the adaptive goals.
+
+## Data model
+
+Every synced row is a JSON object stored with these server columns: `id TEXT PRIMARY KEY` (a UUID made by the client or CLI), `version INTEGER` (from one global counter the server increments on every write), `updated_at INTEGER` (ms since epoch, set by the writer), `deleted INTEGER` (tombstone), and `data TEXT` (the JSON). Keep the fields below inside `data`, alongside `id`, `updated_at` and `deleted`. Extract into columns whatever needs indexing.
+
+### Nutrients
+
+A nutrient map is `{ key: number }`. Missing means unknown, which is different from 0. Keys and units are fixed and shared by the server, CLI, app and skill:
+
+```
+kcal kcal | protein g | carbs g | fat g | fiber g | sugar g | added_sugar g
+sat_fat g | trans_fat g | mono_fat g | poly_fat g | omega3 g | cholesterol mg
+sodium mg | potassium mg | calcium mg | iron mg | magnesium mg | phosphorus mg | zinc mg
+copper mg | manganese mg | selenium ug | iodine ug
+vit_a ug (RAE) | vit_c mg | vit_d ug | vit_e mg | vit_k ug | thiamin mg | riboflavin mg
+niacin mg | pantothenic mg | vit_b6 mg | biotin ug | folate ug (DFE) | vit_b12 ug | choline mg
+caffeine mg | alcohol g | water ml
+```
+
+The server exposes the list, with display names, units, groups (`macro`, `fat`, `mineral`, `vitamin`, `other`) and FDA daily values, at `GET /v1/meta`. The app may also embed the list.
+
+### `foods` (synced)
+
+```json
+{ "id": "uuid", "kind": "food | recipe | quick",
+  "name": "Greek yogurt, plain nonfat", "brand": "Fage", "barcode": "0689544001737",
+  "serving": { "amount": 1, "unit": "container", "grams": 170 },
+  "portions": [ { "label": "1 cup", "grams": 245 }, { "label": "100 g", "grams": 100 } ],
+  "nutrients": { "kcal": 90, "protein": 18 },
+  "components": [ { "food_id": "uuid", "servings": 2 } ],
+  "recipe_servings": 4,
+  "source": "usda | off | custom | agent | recipe", "source_ref": "fdc:171284 | off:0689544001737",
+  "favorite": false, "created_at": 0, "updated_at": 0, "deleted": false }
+```
+
+`nutrients` are for **one serving**. `serving.grams` is optional. When it's known, portions scale by grams; otherwise only by servings. For a recipe, `components` lists the ingredients, `nutrients` is the total divided by `recipe_servings`, and the server recomputes it whenever a recipe is written. `kind: quick` is a calories-and-macros-only item.
+
+### `entries` (synced): the food log
+
+```json
+{ "id": "uuid", "day": "2026-11-08", "meal": "breakfast | lunch | dinner | snack",
+  "logged_at": 0, "food_id": "uuid or null", "name": "Greek yogurt", "brand": "Fage",
+  "servings": 1.5, "serving_label": "container (170 g)", "grams": 255,
+  "nutrients": { "kcal": 135 },
+  "note": "from photo", "source": "app | agent | barcode",
+  "updated_at": 0, "deleted": false }
+```
+
+`day` is the local day in America/Chicago. `nutrients` is a snapshot of the **total for this entry**, so editing a food later doesn't rewrite history. Editing `servings` scales the snapshot, which the client or CLI does.
+
+### `goals` (synced, a single row with `id = "current"`)
+
+```json
+{ "id": "current", "mode": "auto | manual", "plan": "maintain | cut | bulk",
+  "targets": { "kcal": 2350, "protein": 150, "carbs": 260, "fat": 78, "fiber": 33, "sodium": 2300 },
+  "overrides": { "protein": 160 },
+  "limits": ["sodium", "sat_fat", "added_sugar", "cholesterol"],
+  "basis": { "weight_kg": 72.1, "height_cm": 178, "age": 22, "sex": "male",
+             "bmr": 1720, "active_kcal_avg14": 520, "tdee": 2400, "computed_at": 0 },
+  "meal_split": { "breakfast": 0.25, "lunch": 0.35, "dinner": 0.3, "snack": 0.1 },
+  "water_ml": 3000, "updated_at": 0 }
+```
+
+Auto mode works like this. BMR comes from Mifflin–St Jeor, using the latest weight, latest height and age from date of birth. TDEE is BMR plus the 14-day average of active energy, de-duplicated by source as the health skill describes. If active energy is missing, TDEE is BMR × 1.35. `maintain` keeps TDEE, `cut` uses TDEE − 20%, and `bulk` uses TDEE + 10%. Protein is 2.0 g/kg on a cut, otherwise 1.8 g/kg. Fat is 30% of kcal, carbs are the rest, and fiber is 14 g per 1000 kcal. Micronutrients use the FDA daily values, or the adult RDA for the profile's sex where that is more precise. `overrides` always win. The CLI can also set `mode: manual`. Never invent personal numbers: if health data is missing, keep the last basis or use the default 2,200 kcal and say why in `basis.note`.
+
+### `health_days` (synced, server-written, read-only to the app)
+
+`{ "id": "2026-11-08", "day": "2026-11-08", "weight_kg": 72.1, "active_kcal": 540, "basal_kcal": 1700, "steps": 9123, "exercise_min": 34, "updated_at": 0 }`. Fields are null when unknown. Keep 400 days.
+
+### Not synced
+
+- `catalog`: the USDA FoodData Central seed (Foundation, SR Legacy and FNDDS survey foods, which cover mixed dishes like "pizza, cheese, regular crust"). Nutrients are **per 100 g**, plus the USDA portions (`1 cup = 245 g`). Use FTS5 search over name and description. `food seed-usda` downloads and imports it, and is idempotent.
+- `off_cache`: Open Food Facts lookups by barcode, with a User-Agent like `Plate/1.0 (shlokbhakta1@gmail.com)`. Negative results are cached for 1 day.
+- `tokens`, `meta`.
+
+## HTTP API (the app)
+
+All routes except `/v1/ping` need the bearer token. Bodies are JSON. Errors are `{"error": "..."}` with a 4xx or 5xx status.
+
+- `GET /v1/ping` returns `{"ok":true,"version":N}`.
+- `GET /v1/meta` returns the nutrient list described above.
+- `GET /v1/sync?since=V&wait=S` returns `{"version": N, "foods":[...], "entries":[...], "goals":[...], "health_days":[...]}` with every row whose `version > V`, tombstones included. `since=0` is a full snapshot. If there's nothing new and `wait>0`, the server holds the request up to `min(S,25)` seconds and answers as soon as something changes (use a condvar). This is how agent edits show up on the phone within a second.
+- `POST /v1/mutations` takes `{"mutations":[{"table":"foods|entries|goals","op":"upsert|delete","row":{...}}]}` and returns `{"version":N,"applied":k}`. It's idempotent, and last writer wins by `updated_at`: a mutation older than the stored row is ignored. Recipe nutrients are recomputed on the server.
+- `GET /v1/search?q=...&limit=25` merges the user's own foods (favorites and frequently logged first), the catalog and Open Food Facts text search (with a short timeout; skip it if that's slow), and returns `{"results":[Food]}`. Catalog and OFF results come back as Food objects with `id: null`, `source_ref` set, `serving` set to the first USDA portion or 100 g, and `portions` filled in. The client upserts one with a new id when it's logged, and the server dedupes foods by `source_ref`, returning the existing id.
+- `GET /v1/barcode/{code}` returns `{"food": Food}` or a 404. It looks in the user's foods, then the OFF cache, then OFF. A food found this way is saved into `foods`, so it syncs and becomes a recent.
+- `GET /v1/suggest?meal=lunch&day=...` returns `{"recents":[Food],"frequent":[Food],"yesterday":[Entry]}` for one-tap logging. Frequent is weighted by time of day.
+
+## Sync on the phone
+
+The phone keeps a local cache of every synced table in Codable JSON files in Application Support, plus a persisted outbox of mutations. Changes apply to the local cache immediately (optimistic), then flush to `/v1/mutations`. While the app is in the foreground it loops on `GET /v1/sync?since=<last>&wait=25`. It works offline and retries with backoff. The app never computes goals; it reads them.
+
+## CLI (agents)
+
+Every command prints readable text by default and JSON with `--json`. Unless said otherwise, `--date` defaults to today in America/Chicago, and `--meal` defaults from the time of day (before 10:30 breakfast, before 15:00 lunch, before 21:00 dinner, otherwise snack).
+
+```
+food today [--date D] [--json]            # totals vs goals, per meal, micronutrient gaps
+food log "name" [--kcal N --protein N --carbs N --fat N --fiber N ...] [--n key=val ...]
+         [--meal M] [--date D] [--servings X] [--grams G] [--note T]
+food log --food <id|source_ref> [--servings X | --grams G] [--meal M]
+food log --catalog <fdc id or query> --grams G [--meal M]    # USDA per-100 g data, scaled by grams
+food log --json < items.json              # batch: [{name, grams?, servings?, nutrients?, catalog?, food?, meal?, note?}]
+food entries [--date D | --from D --to D] [--json]
+food edit <entry-id> [--servings X] [--grams G] [--meal M] [--date D] [--name T]
+food rm <entry-id>...
+food search "query" [--json]              # own foods, catalog, OFF
+food barcode <code> [--json]
+food food add --json < food.json          # custom food
+food food list [--favorites] | food food fav <id> | food food rm <id>
+food recipe add --json < recipe.json      # components by food id, source_ref, or catalog query plus grams
+food goals [--json] | food goals set key=val... | food goals plan cut|maintain|bulk | food goals auto | food goals manual
+food report [--days 7]                    # averages, adherence, weakest micronutrients, protein and kcal trends
+food health-refresh                       # pull from `health query`, push health_days and profile, recompute goals
+food query "SELECT ..."                   # read-only SQL for anything else
+food rotate-token [grace-hours] | food seed-usda | food serve
+```
+
+Agent edits get `source: "agent"`. They sync to the phone the same way app edits do.
+
+## Quality bar
+
+- The Rust code follows the personal-health style: small modules, no frameworks beyond `tiny_http`, `rusqlite` (`bundled-sqlcipher-vendored-openssl`), `serde_json`, a small HTTP client (`ureq`) and `libc`. Add tests for sync, last-writer-wins, recipe math, serving scaling and goal math (`cargo test`).
+- The app: no third-party packages. Use SwiftUI, Swift Charts, VisionKit `DataScannerViewController` for barcodes, and Liquid Glass (`glassEffect`, `GlassEffectContainer`, `.buttonStyle(.glass)`, and so on). It must look stunning in light and dark mode.
+
+## Server notes
+
+What the server does beyond, or more precisely than, the contract above. All of it is additive; nothing above changed shape.
+
+- **Sync rows** carry their `version`. If `since` is ahead of the server (a restored database), `/v1/sync` returns a full snapshot with `"reset": true`; the client should replace its cache.
+- **`POST /v1/mutations`** also returns `"ids": {"<sent id>": "<stored id>"}` and `"errors": [{"index", "error"}]`. A bad mutation is skipped and reported, not fatal, so one broken row can't wedge the outbox. When a new food repeats a live food's `source_ref`, the server keeps the existing food, returns its id in `ids`, writes a tombstone for the sent id (with `merged_into`) so the client drops it, and points entries at the existing food (now and in later writes). An exact repeat of the stored row is a no-op and doesn't bump the version.
+- **Goals written by a client:** the server keeps its own `basis` and recomputes `targets` from `mode`, `plan` and `overrides`. Server recomputes after a Health refresh don't change `updated_at`, so they never make a client's newer edit lose. `targets` holds every nutrient that has a target, including `water` (from `water_ml`) and the micronutrients. `sat_fat` and `added_sugar` limits are 10% of kcal each (the basis of their DVs). If kcal is overridden in auto mode, the macros follow the overridden kcal. Magnesium uses the 19-30 RDA (400 mg men, 310 mg women) below 31. `basis` also has `weight_day`, `active_days` and `note`. The 14-day active-energy window ends the day before the newest day with Watch active energy (that day is usually cut off by the phone's once-a-day Health sync); it needs 5 days of data, otherwise TDEE is BMR x 1.35.
+- **`health_days`** pick one source per day for active and basal energy, steps and exercise (Shlok's Watch, then any Watch, then his iPhone, then other apps; other people's devices are skipped), and the day's last weighing for weight. Only changed days get a new version.
+- **`GET /v1/search`** takes `off=0` to skip Open Food Facts (otherwise a 1.5 s budget, via search.openfoodfacts.org). OFF fills whatever room is left, and keeps a fifth of `limit` even when USDA fills it. The user's foods carry `times_logged`; catalog results also carry `category` and `dataset` (`foundation`, `sr_legacy`, `survey`). Catalog search ranks whole-word matches first, then prefix matches, then any word, and dedupes repeated names.
+- **`GET /v1/barcode/{code}`** answers 400 for anything but 6 to 14 digits and 502 when OFF can't be reached (not cached). Barcodes match with leading zeros ignored, so UPC-A and EAN-13 forms find the same food. OFF foods: one serving is OFF's `serving_quantity` when it has one, else 100 g.
+- **`GET /v1/suggest`** also returns the `meal` it used. Frequent foods are scored over 90 days by same meal (0.6) plus closeness to the current time of day (0.4), halving every 30 days.
+- **`GET /v1/meta`** also has a `limit` flag per nutrient, `meals`, `groups` and `timezone`.
+- **CLI logging:** nutrient flags are per serving and multiplied by `--servings` (default 1). An item logged by name is also saved as a food with `source: "agent"` and `source_ref: "agent:<name-slug>"` (kind `quick` if it only has kcal and macros), so the app can log it again in one tap; logging that name again updates it. Entry ids can be given as a unique prefix of 4+ characters. Extras beyond the list above: `food suggest [--meal M]`, `food search --limit N --no-off`, `food log --brand B`, `food edit --note T` and nutrient flags on `food edit`, `food food fav <id> --off`.
+- **USDA seed:** the 2026-10-29 Foundation CSV release on fdc.nal.usda.gov has no `food.csv` or `food_nutrient.csv`, so `food seed-usda` tries each release newest first and uses the first complete one (now Foundation 2026-04-30, SR Legacy 2018-04, FNDDS 2024-10-31: 13,602 foods). The download runs as crabcake into `~/.cache/plate`, and the parsed rows are streamed to the service over the socket. Energy falls back to the Atwater values for Foundation foods; omega-3 is ALA + EPA + DHA + DPA; vitamin D falls back to IU / 40. Values are USDA's own; a few FNDDS foods list 0 where SR Legacy has a value (for example the survey "Banana, raw" has 0 iron).
