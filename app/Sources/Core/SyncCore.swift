@@ -8,6 +8,16 @@ enum LWW {
         guard let local else { return true }
         return incoming >= local
     }
+
+    /// A row from `/v1/sync` replaces the local copy unless it's an older server version than the one we
+    /// have (a sync response that arrived after a newer one: the server recomputes goals and recipes
+    /// without changing `updated_at`, so the timestamp alone can't tell), or older by `updated_at` than
+    /// the local copy (an optimistic write the server hasn't acknowledged). nil versions are unknown.
+    static func serverRowWins(updatedAt: Int, version: Int?, local: (updatedAt: Int, version: Int?)?) -> Bool {
+        guard let local else { return true }
+        if let version, let known = local.version, version < known { return false }
+        return incomingWins(incoming: updatedAt, local: local.updatedAt)
+    }
 }
 
 struct MergeResult: Sendable {
@@ -58,13 +68,14 @@ struct LocalDatabase: Codable, Sendable {
         var result = MergeResult()
         for food in payload.foods {
             guard let id = food.id else { continue }
-            if LWW.incomingWins(incoming: food.updatedAt, local: foods[id]?.updatedAt) {
+            if LWW.serverRowWins(updatedAt: food.updatedAt, version: food.version, local: foods[id].map { ($0.updatedAt, $0.version) }) {
                 if foods[id] != food { foods[id] = food; result.foodsChanged = true }
             }
         }
         for entry in payload.entries {
             let local = entries[entry.id]
-            guard LWW.incomingWins(incoming: entry.updatedAt, local: local?.updatedAt) else { continue }
+            guard LWW.serverRowWins(updatedAt: entry.updatedAt, version: entry.version, local: local.map { ($0.updatedAt, $0.version) })
+            else { continue }
             if local == entry { continue }
             if let local, !local.day.isEmpty { result.changedDays.insert(local.day) }
             if !entry.day.isEmpty { result.changedDays.insert(entry.day) }
@@ -80,13 +91,15 @@ struct LocalDatabase: Codable, Sendable {
             }
         }
         for g in payload.goals where g.id == "current" {
-            if LWW.incomingWins(incoming: g.updatedAt, local: goals?.updatedAt), goals != g {
+            if LWW.serverRowWins(updatedAt: g.updatedAt, version: g.version, local: goals.map { ($0.updatedAt, $0.version) }),
+               goals != g {
                 goals = g
                 result.goalsChanged = true
             }
         }
         for h in payload.healthDays {
-            if LWW.incomingWins(incoming: h.updatedAt, local: healthDays[h.id]?.updatedAt), healthDays[h.id] != h {
+            if LWW.serverRowWins(updatedAt: h.updatedAt, version: h.version, local: healthDays[h.id].map { ($0.updatedAt, $0.version) }),
+               healthDays[h.id] != h {
                 healthDays[h.id] = h
                 result.healthChanged = true
             }
@@ -99,6 +112,7 @@ struct LocalDatabase: Codable, Sendable {
     /// replaces the tables and `version` goes back to the server's. Local rows the snapshot lacks, or has an
     /// older copy of, are kept and returned as mutations to send again, so nothing written here is lost.
     /// Ingredient foods come before recipes, and foods before entries, so references resolve in order.
+    /// Kept rows drop their version: it came from the newer database, and the restored one numbers lower.
     mutating func reset(to payload: SyncPayload) -> [Mutation] {
         var fresh = LocalDatabase()
         fresh.merge(payload)
@@ -111,16 +125,21 @@ struct LocalDatabase: Codable, Sendable {
         for f in localFoods {
             guard let id = f.id, keep(f.updatedAt, over: fresh.foods[id]?.updatedAt) else { continue }
             if f.deleted && fresh.foods[id] == nil { continue }  // nothing to delete on the server
+            var f = f
+            f.version = nil
             fresh.foods[id] = f
             resend.append(f.deleted ? .delete(.foods, id: id, at: f.updatedAt) : .upsert(.foods, f))
         }
         for e in entries.values.sorted(by: { $0.updatedAt < $1.updatedAt }) {
             guard keep(e.updatedAt, over: fresh.entries[e.id]?.updatedAt) else { continue }
             if e.deleted && fresh.entries[e.id] == nil { continue }
+            var e = e
+            e.version = nil
             fresh.entries[e.id] = e
             resend.append(e.deleted ? .delete(.entries, id: e.id, at: e.updatedAt) : .upsert(.entries, e))
         }
-        if let g = goals, keep(g.updatedAt, over: fresh.goals?.updatedAt) {
+        if var g = goals, keep(g.updatedAt, over: fresh.goals?.updatedAt) {
+            g.version = nil
             fresh.goals = g
             resend.append(.upsert(.goals, g))
         }
@@ -170,6 +189,44 @@ struct LocalDatabase: Codable, Sendable {
         case Table.goals.rawValue: goals = nil
         case Table.healthDays.rawValue: healthDays[id] = nil
         default: break
+        }
+    }
+
+    /// Applies the outbox's writes again on launch. The outbox is saved on every write but the cache only
+    /// after a short delay, so after a crash the cache can lack a write the outbox still holds; without
+    /// this, the next edit of that row would start from the stale copy and replace the queued write.
+    /// A queued write never overrides a newer copy of the row (one synced from another device).
+    mutating func replay(_ outbox: Outbox) {
+        let decoder = JSONDecoder()
+        for item in outbox.items {
+            let m = item.mutation
+            guard let data = try? JSONEncoder().encode(m.row), let id = m.row.object?["id"]?.string else { continue }
+            let at = Int(saturating: m.row.object?["updated_at"]?.double ?? 0)
+            switch (m.table, m.op) {
+            case (Table.entries.rawValue, "delete"):
+                guard var e = entries[id], LWW.incomingWins(incoming: at, local: e.updatedAt) else { continue }
+                e.deleted = true
+                e.updatedAt = at
+                entries[id] = e
+            case (Table.foods.rawValue, "delete"):
+                guard var f = foods[id], LWW.incomingWins(incoming: at, local: f.updatedAt) else { continue }
+                f.deleted = true
+                f.updatedAt = at
+                foods[id] = f
+            case (Table.entries.rawValue, _):
+                guard let e = try? decoder.decode(Entry.self, from: data),
+                      LWW.incomingWins(incoming: e.updatedAt, local: entries[id]?.updatedAt) else { continue }
+                put(e)
+            case (Table.foods.rawValue, _):
+                guard let f = try? decoder.decode(Food.self, from: data),
+                      LWW.incomingWins(incoming: f.updatedAt, local: foods[id]?.updatedAt) else { continue }
+                put(f)
+            case (Table.goals.rawValue, _):
+                guard let g = try? decoder.decode(Goals.self, from: data),
+                      LWW.incomingWins(incoming: g.updatedAt, local: goals?.updatedAt) else { continue }
+                goals = g
+            default: continue
+            }
         }
     }
 

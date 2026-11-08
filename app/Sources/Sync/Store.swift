@@ -86,6 +86,10 @@ final class Store {
     @ObservationIgnored private var flushBackoff = Backoff()
     @ObservationIgnored private var retryTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    /// The last `/v1/sync` queued; see `syncOnce`.
+    @ObservationIgnored private var syncQueue: Task<Void, Never>?
+    /// In the foreground (the long-poll may run).
+    @ObservationIgnored private var active = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private var cacheURL: URL { directory.appending(path: "cache.json") }
@@ -109,6 +113,11 @@ final class Store {
                 hasData = true
             }
             outbox = Outbox.load(from: directory.appending(path: "outbox.json"))
+            // The cache is saved after a delay, so a crash can leave it behind the outbox.
+            if !outbox.isEmpty {
+                db.replay(outbox)
+                hasData = true
+            }
         }
         rebuildAll()
     }
@@ -389,6 +398,7 @@ final class Store {
 
     /// Called on scenePhase changes: long-poll only while in the foreground.
     func setActive(_ active: Bool) {
+        self.active = active
         if active {
             startLive()
             Task { await flush() }
@@ -416,9 +426,8 @@ final class Store {
             do {
                 let wait = first ? 0 : 25
                 let started = Date()
-                let payload = try await api.sync(since: version, wait: wait)
+                let changed = try await syncOnce(api, wait: wait)
                 if Task.isCancelled { break }
-                let changed = apply(payload)
                 first = false
                 backoff.reset()
                 isOnline = true
@@ -444,16 +453,36 @@ final class Store {
         }
     }
 
-    /// Pull to refresh: one immediate sync plus a flush.
+    /// One `/v1/sync` at a time: each request waits for the one before it and is applied before the next
+    /// starts, and reads the cursor only then. So an older response can't land after a newer one, and
+    /// the cursor never moves backwards (except on a reset). Returns whether anything changed.
+    @discardableResult
+    private func syncOnce(_ api: APIClient, full: Bool = false, wait: Int) async throws -> Bool {
+        let previous = syncQueue
+        let task = Task { @MainActor [weak self] () async throws -> Bool in
+            await previous?.value
+            try Task.checkCancellation()
+            guard let self else { return false }
+            let payload = try await api.sync(since: full ? 0 : self.version, wait: wait)
+            return self.apply(payload)
+        }
+        syncQueue = Task { _ = await task.result }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    /// Pull to refresh: one immediate sync plus a flush. A long-poll in flight is cancelled rather than
+    /// waited on (it can hold for 25 s) and restarted afterwards.
     func syncNow() async {
         guard let api else {
             try? await Task.sleep(for: .milliseconds(400))
             return
         }
+        pollTask?.cancel()
+        pollTask = nil
+        defer { if active { startLive() } }
         await flush()
         do {
-            let payload = try await api.sync(since: version, wait: 0)
-            apply(payload)
+            try await syncOnce(api, wait: 0)
             isOnline = true
             authFailed = false
             lastSyncAt = Date()
@@ -547,7 +576,7 @@ final class Store {
     private func fullSync() async {
         guard let api else { return }
         do {
-            apply(try await api.sync(since: 0, wait: 0))
+            try await syncOnce(api, full: true, wait: 0)
         } catch {
             print("Plate: full sync failed: \(error)")
         }
@@ -581,7 +610,7 @@ final class Store {
         }
         let found = try await api.barcode(barcode)
         if let f = found, let id = f.id, !db.isDeletedFood(id),
-           LWW.incomingWins(incoming: f.updatedAt, local: db.foods[id]?.updatedAt) {
+           LWW.serverRowWins(updatedAt: f.updatedAt, version: f.version, local: db.foods[id].map { ($0.updatedAt, $0.version) }) {
             db.put(f)
             foods[id] = f
             rebuildFoods()

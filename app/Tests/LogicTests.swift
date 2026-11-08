@@ -161,6 +161,71 @@ server.updatedAt = 800; server.name = "server"
 db.merge(SyncPayload(version: 13, entries: [server]))
 check(db.entries["local"]?.updatedAt == 900, "a newer optimistic local write survives an older server copy")
 
+// Out-of-order sync responses: the server recomputes goals without changing updated_at, so versions decide
+var ooo = LocalDatabase()
+var goalsOld = Goals(); goalsOld.updatedAt = 50; goalsOld.version = 12; goalsOld.targets = ["kcal": 2000]
+var goalsNew = goalsOld; goalsNew.version = 15; goalsNew.targets = ["kcal": 2200]
+ooo.merge(SyncPayload(version: 15, goals: [goalsNew]))
+merge = ooo.merge(SyncPayload(version: 12, goals: [goalsOld]))
+check(ooo.goals?.kcal == 2200 && !merge.goalsChanged && ooo.version == 15,
+      "an older response arriving late can't regress recomputed goals or move the cursor back")
+var goalsNewer = goalsNew; goalsNewer.version = 16; goalsNewer.targets = ["kcal": 2300]
+ooo.merge(SyncPayload(version: 16, goals: [goalsNewer]))
+check(ooo.goals?.kcal == 2300, "a newer server version with the same updated_at is taken")
+var oooEntry = Entry(id: "o", day: day, meal: .lunch, name: "v9", nutrients: [:]); oooEntry.updatedAt = 100; oooEntry.version = 9
+var oooStale = oooEntry; oooStale.name = "v7"; oooStale.version = 7
+ooo.merge(SyncPayload(version: 9, entries: [oooEntry]))
+ooo.merge(SyncPayload(version: 7, entries: [oooStale]))
+check(ooo.entries["o"]?.name == "v9" && ooo.version == 16, "a lower version of an entry is ignored at the same timestamp")
+var oooLocal = oooEntry; oooLocal.name = "local edit"; oooLocal.updatedAt = 300
+ooo.put(oooLocal)
+var oooServer = oooEntry; oooServer.name = "other device"; oooServer.updatedAt = 200; oooServer.version = 20
+ooo.merge(SyncPayload(version: 20, entries: [oooServer]))
+check(ooo.entries["o"]?.name == "local edit", "a higher server version still loses to a newer unacknowledged local write")
+var oooEcho = oooLocal; oooEcho.version = 21
+ooo.merge(SyncPayload(version: 21, entries: [oooEcho]))
+check(ooo.entries["o"]?.version == 21, "the server's echo of the local write brings its version")
+let tieNoVersion = { () -> Entry in var e = oooEcho; e.name = "unversioned"; e.version = nil; return e }()
+ooo.merge(SyncPayload(version: 22, entries: [tieNoVersion]))
+check(ooo.entries["o"]?.name == "unversioned", "without a version, LWW by updated_at decides")
+
+// Outbox replay on launch: the cache is saved after a delay, so it can miss a write the outbox holds
+var staleCache = LocalDatabase()
+var cachedEntry = Entry(id: "c", day: day, meal: .lunch, name: "before", servings: 1, nutrients: ["kcal": 100]); cachedEntry.updatedAt = 100
+var cachedFood = Food(id: "cf", name: "Cached food", nutrients: [:]); cachedFood.updatedAt = 100
+var doomed = cachedEntry; doomed.id = "d"; doomed.name = "to delete"
+var synced = cachedEntry; synced.id = "s"; synced.name = "newer from another device"; synced.updatedAt = 500
+staleCache.put(cachedEntry); staleCache.put(cachedFood); staleCache.put(doomed); staleCache.put(synced)
+var pending = Outbox()
+var editedEntry = cachedEntry; editedEntry.name = "after"; editedEntry.servings = 2; editedEntry.updatedAt = 200
+pending.enqueue(.upsert(.entries, editedEntry))
+var newEntry = cachedEntry; newEntry.id = "n"; newEntry.name = "new offline"; newEntry.day = "2026-11-07"; newEntry.updatedAt = 210
+pending.enqueue(.upsert(.entries, newEntry))
+var renamedFood = cachedFood; renamedFood.name = "Renamed"; renamedFood.updatedAt = 220
+pending.enqueue(.upsert(.foods, renamedFood))
+pending.enqueue(.delete(.entries, id: "d", at: 230))
+var olderOutboxed = synced; olderOutboxed.name = "older queued copy"; olderOutboxed.updatedAt = 400
+pending.enqueue(.upsert(.entries, olderOutboxed))
+var pendingGoals = Goals(); pendingGoals.updatedAt = 240; pendingGoals.overrides = ["protein": 170]
+pending.enqueue(.upsert(.goals, pendingGoals))
+let replayURL = FileManager.default.temporaryDirectory.appending(path: "plate-replay-\(UUID().uuidString)/outbox.json")
+try! pending.save(to: replayURL)
+let reloaded = Outbox.load(from: replayURL)
+var relaunched = try! JSONDecoder().decode(LocalDatabase.self, from: JSONEncoder().encode(staleCache))
+relaunched.replay(reloaded)
+try? FileManager.default.removeItem(at: replayURL.deletingLastPathComponent())
+check(relaunched.entries["c"]?.name == "after" && relaunched.entries["c"]?.servings == 2 && relaunched.entries["c"]?.updatedAt == 200,
+      "a queued edit missing from the cache is applied again on launch")
+check(relaunched.entries["n"]?.name == "new offline" && relaunched.foods["cf"]?.name == "Renamed", "queued new rows and food edits too")
+check(relaunched.entries["d"]?.deleted == true && relaunched.entries["d"]?.name == "to delete", "a queued delete keeps the known fields")
+check(relaunched.entries["s"]?.name == "newer from another device", "a queued write never overrides a newer cached copy")
+check(relaunched.goals?.overrides["protein"] == 170, "queued goals")
+var nextEdit = relaunched.entries["c"]!; nextEdit.note = "later"; nextEdit.updatedAt = 300
+var coalesced = reloaded
+coalesced.enqueue(.upsert(.entries, nextEdit))
+check(coalesced.items.first(where: { $0.mutation.key == "entries/c" })?.mutation.row.object?["servings"]?.double == 2,
+      "a later edit of the row builds on the queued change instead of replacing it with the stale copy")
+
 // Reset: the server's database is behind ours (SPEC "Server notes")
 var ahead = LocalDatabase()
 var keptFood = Food(id: "kept", name: "Server copy older", nutrients: ["kcal": 1]); keptFood.updatedAt = 100
@@ -185,6 +250,9 @@ check(ahead.foods["kept"]?.name == "Server copy older" && ahead.foods["srv"]?.na
 check(resend.map(\.key) == ["foods/local-only", "foods/kept", "foods/local-recipe", "entries/le"],
       "re-sends rows missing from or older in the snapshot, ingredients before recipes before entries: \(resend.map(\.key))")
 check(resend.allSatisfy { $0.op == "upsert" } && ahead.entries["le"] != nil, "re-sent as upserts, kept locally")
+var restoredCopy = ahead.foods["kept"]!; restoredCopy.version = 41
+ahead.merge(SyncPayload(version: 41, foods: [restoredCopy]))
+check(ahead.foods["kept"]?.version == 41, "rows kept over a reset forget the old server's version, so the restored one's lower numbers apply")
 
 // ids: the server kept an existing food for one we sent
 var merging = LocalDatabase()
@@ -301,6 +369,15 @@ let noonChicago = Days.date("2026-11-08")
 check(Days.key(noonChicago) == "2026-11-08", "day key round trip")
 check(Days.add(1, to: "2026-11-01") == "2026-11-02" && Days.add(-1, to: "2026-03-08") == "2026-03-07", "day arithmetic across DST")
 check(Days.weekStart("2026-11-08") == "2026-11-02", "weeks start Monday")
+let lateMar7 = Days.calendar.date(from: DateComponents(year: 2026, month: 3, day: 7, hour: 23, minute: 30))!
+let lateMar7Ms = Int(lateMar7.timeIntervalSince1970) * 1000 + 123
+let movedMs = Days.moving(loggedAt: lateMar7Ms, to: "2026-03-08")
+let movedDate = Date(timeIntervalSince1970: Double(movedMs) / 1000)
+let movedParts = Days.calendar.dateComponents([.hour, .minute], from: movedDate)
+check(Days.key(movedDate) == "2026-03-08" && movedParts.hour == 23 && movedParts.minute == 30 && movedMs % 1000 == 123
+      && movedMs - lateMar7Ms == 23 * 3_600_000, "moving an entry across DST keeps its wall-clock time on the new day")
+check(Days.key(Date(timeIntervalSince1970: Double(Days.moving(loggedAt: movedMs, to: "2026-11-01")) / 1000)) == "2026-11-01"
+      && Days.moving(loggedAt: 0, to: "2026-03-08") == 0, "moving across the fall change; unknown stays unknown")
 check(Days.title("2026-11-07", today: "2026-11-08") == "Yesterday" && Days.title("2026-11-06", today: "2026-11-08") == "Fri, Nov 6", "titles")
 func at(_ h: Int, _ m: Int) -> Date { Days.calendar.date(bySettingHour: h, minute: m, second: 0, of: noonChicago)! }
 check(Days.meal(at: at(10, 29)) == .breakfast && Days.meal(at: at(10, 30)) == .lunch && Days.meal(at: at(14, 59)) == .lunch

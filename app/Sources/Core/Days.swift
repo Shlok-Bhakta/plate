@@ -83,6 +83,18 @@ enum Days {
 
     static func hour(_ date: Date = Days.now()) -> Int { calendar.component(.hour, from: date) }
 
+    /// `logged_at` moved to `day` at the same Chicago wall-clock time. Adding 24 h steps would drift an
+    /// hour across a DST change and could land on the wrong day. 0 (unknown) stays unknown.
+    static func moving(loggedAt: Int, to day: String) -> Int {
+        guard loggedAt > 0 else { return loggedAt }
+        let old = Date(timeIntervalSince1970: Double(loggedAt / 1000))
+        let time = calendar.dateComponents([.hour, .minute, .second], from: old)
+        let start = calendar.startOfDay(for: date(day))
+        guard let moved = calendar.date(bySettingHour: time.hour ?? 12, minute: time.minute ?? 0, second: time.second ?? 0, of: start)
+        else { return loggedAt }
+        return Int(moved.timeIntervalSince1970) * 1000 + loggedAt % 1000
+    }
+
     /// A `logged_at` for an entry put on `day`: now when it's today, otherwise a time typical of the meal.
     static func loggedAt(day: String, meal: Meal) -> Int {
         if day == today { return Int(now().timeIntervalSince1970 * 1000) }

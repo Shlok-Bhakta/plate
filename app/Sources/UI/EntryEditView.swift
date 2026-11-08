@@ -196,10 +196,9 @@ private struct EntryEditForm: View {
         Binding(get: { Days.date(entry.day) }, set: { d in
             let key = Days.key(d)
             guard key != entry.day else { return }
-            let shift = Days.calendar.dateComponents([.day], from: Days.date(entry.day), to: Days.date(key)).day ?? 0
             edit {
                 $0.day = key
-                $0.loggedAt += shift * 86_400_000
+                $0.loggedAt = Days.moving(loggedAt: $0.loggedAt, to: key)
             }
         })
     }
