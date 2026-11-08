@@ -153,6 +153,9 @@ struct FoodSearchView: View {
     @Binding var path: [AddRoute]
     var isSheet: Bool
     var onScan: () -> Void
+    /// Picker mode (recipe ingredients): ⊕ picks the food instead of logging it, and the idle state lists
+    /// your own foods instead of one-tap logging suggestions.
+    var pick: ((Food) -> Void)? = nil
     @Environment(Store.self) private var store
 
     @State private var serverResults: [Food] = []
@@ -166,7 +169,11 @@ struct FoodSearchView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 if trimmed.isEmpty {
-                    SuggestionsContent(meal: meal, day: day, path: $path, onScan: onScan)
+                    if let pick {
+                        IngredientSuggestions(path: $path, pick: pick)
+                    } else {
+                        SuggestionsContent(meal: meal, day: day, path: $path, onScan: onScan)
+                    }
                 } else {
                     results
                 }
@@ -221,7 +228,7 @@ struct FoodSearchView: View {
         if !products.isEmpty { resultGroup("Products", products) }
 
         if mine.isEmpty && catalog.isEmpty && products.isEmpty && !loading && searchedQuery == trimmed {
-            NoResults(query: trimmed, path: $path, onScan: onScan)
+            NoResults(query: trimmed, path: $path, onScan: onScan, picking: pick != nil)
         }
         if failed || (!store.isDemo && store.connection != .synced && !store.isOnline) {
             Text("Offline: showing your foods only")
@@ -236,8 +243,10 @@ struct FoodSearchView: View {
             VStack(spacing: 0) {
                 ForEach(Array(foods.enumerated()), id: \.element.listID) { i, food in
                     if i > 0 { Divider().padding(.leading, Space.l) }
-                    FoodResultRow(food: food) { path.append(.food(food)) } onLog: {
-                        Actions.log(food, servings: 1, meal: meal, day: day)
+                    FoodResultRow(food: food, actionLabel: pick == nil ? nil : "Add \(food.name) to recipe") {
+                        path.append(.food(food))
+                    } onLog: {
+                        if let pick { pick(food) } else { Actions.log(food, servings: 1, meal: meal, day: day) }
                     }
                 }
             }
@@ -400,6 +409,8 @@ struct SuggestionRow: View {
 /// A search result: name, brand and serving, kcal per serving, ⊕.
 struct FoodResultRow: View {
     var food: Food
+    /// VoiceOver label for ⊕ when it doesn't log (picker mode).
+    var actionLabel: String? = nil
     var onOpen: () -> Void
     var onLog: () -> Void
 
@@ -424,7 +435,7 @@ struct FoodResultRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            LogPlusButton(label: "Log \(food.name)", action: onLog)
+            LogPlusButton(label: actionLabel ?? "Log \(food.name)", action: onLog)
         }
         .padding(.leading, Space.l)
         .padding(.trailing, 6)
@@ -436,12 +447,15 @@ private struct NoResults: View {
     var query: String
     @Binding var path: [AddRoute]
     var onScan: () -> Void
+    var picking = false
 
     var body: some View {
         VStack(spacing: 14) {
             Text("No match for ‘\(query)’").font(.headline)
             VStack(spacing: 10) {
-                Button { path.append(.quickAdd) } label: { ActionLabel(title: "Quick add", symbol: "bolt.fill").frame(maxWidth: 240) }
+                if !picking {
+                    Button { path.append(.quickAdd) } label: { ActionLabel(title: "Quick add", symbol: "bolt.fill").frame(maxWidth: 240) }
+                }
                 Button { path.append(.create(name: query, barcode: nil)) } label: {
                     ActionLabel(title: "Create ‘\(query)’", symbol: "plus").lineLimit(1).frame(maxWidth: 240)
                 }

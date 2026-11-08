@@ -174,6 +174,17 @@ final class Store {
 
     func usageKey(_ e: Entry) -> String { e.foodID ?? "n:" + e.name.lowercased() }
 
+    /// How often a food was logged in the last 90 days and when last (Library's "12× · Tue" hint).
+    func usage(of foodID: String?) -> (count: Int, lastDay: String)? {
+        guard let foodID, let u = usage[foodID] else { return nil }
+        return (u.count, u.last.day)
+    }
+
+    /// Recipes that use a food as an ingredient.
+    func recipes(using foodID: String) -> [Food] {
+        recipes.filter { $0.components.contains { $0.foodID == foodID } }
+    }
+
     /// Own foods matching a query, instantly (favorites and frequently logged first).
     func searchLocal(_ query: String, limit: Int = 20) -> [Food] {
         let tokens = query.lowercased().split(separator: " ").map(String.init).filter { !$0.isEmpty }

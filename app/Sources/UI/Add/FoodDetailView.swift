@@ -7,6 +7,8 @@ struct FoodDetailView: View {
     @Binding var meal: Meal
     var day: String
     var source = "app"
+    /// Recipe-ingredient mode: the bottom button reads "Add to recipe" and hands back the amount.
+    var addToRecipe: ((AmountUnit, Double) -> Void)? = nil
     var onLogged: () -> Void
 
     @Environment(Store.self) private var store
@@ -18,9 +20,13 @@ struct FoodDetailView: View {
     @State private var sheet: FoodSheet?
 
     private enum FoodSheet: Identifiable {
-        case edit(Food), copy(Food)
+        case edit(Food), copy(Food), recipe(Food)
         var id: String {
-            switch self { case .edit(let f): "e" + f.listID; case .copy(let f): "c" + f.listID }
+            switch self {
+            case .edit(let f): "e" + f.listID
+            case .copy(let f): "c" + f.listID
+            case .recipe(let f): "r" + f.listID
+            }
         }
     }
 
@@ -34,6 +40,7 @@ struct FoodDetailView: View {
                 header
                 PreviewCard(nutrients: scaled)
                 AmountCard(food: current, unit: $unit, amount: $amount)
+                if current.kind == .recipe { RecipeIngredientsCard(recipe: current) }
                 NutritionLabel(nutrients: scaled, servingText: servingText, goals: store.goals,
                                knownCount: current.nutrients.count)
             }
@@ -51,6 +58,7 @@ struct FoodDetailView: View {
                 switch s {
                 case .edit(let f): CustomFoodForm(editing: f) { _ in sheet = nil }
                 case .copy(let f): CustomFoodForm(copying: f) { _ in sheet = nil }
+                case .recipe(let f): RecipeBuilderView(editing: f) { _ in sheet = nil }
                 }
             }
         }
@@ -100,11 +108,16 @@ struct FoodDetailView: View {
 
     private var addButton: some View {
         Button {
+            if let addToRecipe {
+                addToRecipe(unit, amount)
+                onLogged()
+                return
+            }
             let e = Actions.log(current, servings: servings, meal: meal, day: day, source: source)
             savedID = e.foodID
             onLogged()
         } label: {
-            Text("Add to \(meal.title) · \(Fmt.kcal(scaled["kcal"])) kcal")
+            Text("\(addToRecipe == nil ? "Add to \(meal.title)" : "Add to recipe") · \(Fmt.kcal(scaled["kcal"])) kcal")
                 .font(.headline)
                 .monospacedDigit()
                 .contentTransition(.numericText(value: scaled["kcal"] ?? 0))
@@ -134,8 +147,11 @@ struct FoodDetailView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
-                if current.source == "custom", current.id != nil {
+                if current.source == "custom", current.kind != .recipe, current.id != nil {
                     Button { sheet = .edit(current) } label: { Label("Edit food", systemImage: "pencil") }
+                }
+                if current.kind == .recipe, current.id != nil {
+                    Button { sheet = .recipe(current) } label: { Label("Edit recipe", systemImage: "pencil") }
                 }
                 Button { sheet = .copy(current) } label: { Label("Copy as new food", systemImage: "doc.on.doc") }
                 if let id = current.id, store.food(id: id) != nil {

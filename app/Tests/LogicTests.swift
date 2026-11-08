@@ -36,6 +36,50 @@ check(NutritionMath.kcalFromMacros(protein: nil, carbs: nil, fat: nil) == nil, "
 let shares = NutritionMath.macroKcalShares(["protein": 25, "carbs": 25, "fat": 0])
 check(near(shares.protein, 0.5) && near(shares.fat, 0), "macro kcal shares")
 
+// MARK: Recipe math
+
+let oatsFood = Food(id: "oats", name: "Oats", serving: Serving(amount: 1, unit: "cup", grams: 80),
+                    nutrients: ["kcal": 300, "protein": 10, "fiber": 8])
+let milkFood = Food(id: "milk", name: "Milk", serving: Serving(amount: 1, unit: "cup", grams: 244),
+                    nutrients: ["kcal": 120, "protein": 8, "calcium": 300])
+let saltFood = Food(id: "salt", name: "Salt", nutrients: ["sodium": 2300])
+// Same numbers as the server's recipes_are_recomputed_on_the_server test: 2 cups oats + 244 g milk, 2 servings.
+let milkServings = milkFood.servings(amount: 244, unit: .grams)
+check(near(milkServings, 1) && near(RecipeMath.servings(of: milkFood, grams: 122), 0.5), "component grams → servings")
+check(RecipeMath.servings(of: saltFood, grams: 5) == nil, "no serving weight: grams can't convert")
+let oatsRecipe = RecipeMath.totals([.init(food: oatsFood, servings: 2), .init(food: milkFood, servings: milkServings)], recipeServings: 2)
+check(near(oatsRecipe.total["kcal"], 720) && near(oatsRecipe.perServing["kcal"], 360) && near(oatsRecipe.perServing["protein"], 14),
+      "per-serving = component totals / servings: \(oatsRecipe.perServing)")
+check(near(oatsRecipe.perServing["fiber"], 8) && near(oatsRecipe.perServing["calcium"], 150), "keys known in any component are summed")
+check(near(oatsRecipe.totalGrams, 404) && near(oatsRecipe.gramsPerServing, 202), "serving weight when every component has one")
+check(oatsRecipe.partial == ["fiber", "calcium"], "missing nutrients propagate as partial: \(oatsRecipe.partial)")
+check(oatsRecipe.perServing["fat"] == nil, "unknown in every component stays unknown")
+let portionScaled = RecipeMath.totals([.init(food: yogurt, servings: yogurt.servings(amount: 1, unit: .portion(0)))], recipeServings: 1)
+check(near(portionScaled.perServing["kcal"], 90 * 245 / 170), "portions scale by weight")
+let salted = RecipeMath.totals([.init(food: oatsFood, servings: 1), .init(food: saltFood, servings: 0.25)], recipeServings: 4)
+check(salted.gramsPerServing == nil && near(salted.perServing["sodium"], 143.75) && salted.partial.contains("kcal"),
+      "a weightless component drops the serving weight and marks kcal partial")
+check(RecipeMath.totals([.init(food: oatsFood, servings: 0)], recipeServings: 2).total.isEmpty, "zero-serving components are ignored")
+check(near(RecipeMath.totals([.init(food: oatsFood, servings: 1)], recipeServings: 0).perServing["kcal"], 300),
+      "non-positive recipe servings count as 1, like the server")
+let built = RecipeMath.recipe(name: "Overnight oats", parts: [.init(food: oatsFood, servings: 2), .init(food: milkFood, servings: 1)], recipeServings: 2)
+check(built.kind == .recipe && built.source == "recipe" && built.recipeServings == 2 && built.id != nil, "recipe row shape")
+check(built.components == [Component(foodID: "oats", servings: 2), Component(foodID: "milk", servings: 1)], "components by food id")
+check(near(built.kcal, 360) && built.serving.unit == "serving" && near(built.serving.grams, 202), "per-serving nutrients and serving weight")
+let builtJSON = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(built)) as! [String: Any]
+check(builtJSON["kind"] as? String == "recipe" && builtJSON["recipe_servings"] as? Double == 2
+      && (builtJSON["components"] as? [[String: Any]])?.first?["food_id"] as? String == "oats", "recipe wire format")
+var edited = built
+edited.favorite = true
+let rebuilt = RecipeMath.recipe(name: "Oats for 4", parts: [.init(food: oatsFood, servings: 4)], recipeServings: 4, base: edited)
+check(rebuilt.id == built.id && rebuilt.favorite && rebuilt.name == "Oats for 4" && near(rebuilt.kcal, 300), "editing keeps identity")
+let logged = rebuilt.entry(servings: 1.5, meal: .breakfast, day: "2026-11-08")
+check(near(logged.kcal, 450) && near(logged.grams, 120) && logged.foodID == built.id, "a recipe logs like any food")
+let demoRecipes = DemoData.recipes
+check(demoRecipes.count >= 4 && demoRecipes.allSatisfy { r in
+    r.components.allSatisfy { c in DemoData.allFoods.contains { $0.id == c.foodID } } && (r.kcal ?? 0) > 0
+}, "demo recipes point at demo foods and have nutrients")
+
 // MARK: Nutrient sums and day summaries
 
 let sum = NutritionMath.sum([["kcal": 100, "protein": 10], ["kcal": 50.5, "fiber": 2], [:]])

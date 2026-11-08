@@ -80,7 +80,7 @@ extension Food {
 
     /// The serving label stored on entries: "container (170 g)".
     var servingLabel: String {
-        if let g = servingGrams, serving.unit != "g" { return "\(servingName) (\(Fmt.trim(g)) g)" }
+        if let g = servingGrams, serving.unit != "g" { return "\(servingName) (\(Fmt.grams(g)) g)" }
         return servingName
     }
 

@@ -117,25 +117,8 @@ enum DemoData {
               "calcium": 200, "vit_a": 74, "phosphorus": 128, "zinc": 1]),
     ]
 
-    static var recipes: [Food] {
-        var bowl = food("recipe-bowl", "Chicken rice bowl", unit: "serving", grams: 380, source: "recipe",
-                        ["kcal": 640, "protein": 48, "carbs": 72, "fat": 16, "fiber": 6, "sodium": 520,
-                         "potassium": 900, "vit_c": 50, "iron": 3, "vit_k": 110, "selenium": 40])
-        bowl.kind = .recipe
-        bowl.recipeServings = 4
-        bowl.components = [Component(foodID: "demo-chicken", servings: 3.5), Component(foodID: "demo-rice", servings: 7),
-                           Component(foodID: "demo-broccoli", servings: 2)]
-        var oats = food("recipe-oats", "Overnight oats", unit: "jar", grams: 330, source: "recipe", fav: true,
-                        ["kcal": 420, "protein": 30, "carbs": 58, "fat": 8, "fiber": 7, "sugar": 20,
-                         "calcium": 420, "potassium": 620, "iron": 2.2, "magnesium": 80, "vit_c": 8])
-        oats.kind = .recipe
-        oats.recipeServings = 2
-        oats.components = [Component(foodID: "demo-oats", servings: 2), Component(foodID: "demo-yogurt", servings: 1),
-                           Component(foodID: "demo-berries", servings: 1)]
-        return [bowl, oats]
-    }
-
-    static var allFoods: [Food] { foods + recipes }
+    /// Recipes and the extra Library foods live in DemoLibrary.swift.
+    static var allFoods: [Food] { foods + libraryFoods + recipes }
 
     /// Search results the demo "server" returns for catalog and product queries.
     static let catalog: [Food] = {

@@ -13,7 +13,17 @@ struct ToastModel: Equatable {
     /// Entries this toast deleted (Undo restores them).
     var deleted: [Entry] = []
     var shownAt = Date()
-    var hasUndo: Bool { !created.isEmpty || !deleted.isEmpty }
+    /// A custom trailing action ("Undo" for food edits, "Log a serving" after saving a recipe).
+    var action: ToastAction?
+    var hasUndo: Bool { !created.isEmpty || !deleted.isEmpty || action != nil }
+}
+
+/// A toast's trailing button that runs a closure; equal by identity so toasts stay Equatable.
+struct ToastAction: Equatable {
+    let id = UUID()
+    var title = "Undo"
+    var run: @MainActor () -> Void
+    static func == (a: ToastAction, b: ToastAction) -> Bool { a.id == b.id }
 }
 
 @Observable
@@ -79,6 +89,11 @@ final class Toasts {
 
     func undo(store: Store) {
         guard let model = current else { return }
+        if let action = model.action {
+            dismiss()
+            action.run()
+            return
+        }
         if !model.created.isEmpty { store.delete(model.created) }
         if !model.deleted.isEmpty { store.restore(model.deleted) }
         Haptics.soft()
@@ -163,7 +178,7 @@ struct ToastView: View {
                         .contentTransition(.numericText())
                     if t.hasUndo {
                         Spacer(minLength: 4)
-                        Button("Undo") { toasts.undo(store: store) }
+                        Button(t.action?.title ?? "Undo") { toasts.undo(store: store) }
                             .scaledFont(15, .semibold, relativeTo: .subheadline)
                             .foregroundStyle(Palette.accentInk)
                             .buttonStyle(.plain)

@@ -20,6 +20,11 @@
 //   -PlateNutrient <key>      open a nutrient's page (with -PlateScreen trends or nutrients)
 //   -PlateNutrientsScroll <key> scroll Nutrients detail to that nutrient's row
 //   -PlateSelectDaysAgo <n>   select the day n days back in every Trends chart (shows the callouts)
+//   Library (wave 2): -PlateScreen recipes | foods | recipe (edit a recipe) | newrecipe | picker
+//                     (ingredient picker) | ingredient (amount editor) | recipedetail;
+//                     -PlateSegment favorites|foods|recipes; -PlateLibraryQuery <text>
+//   Settings (wave 2): -PlateScreen goals | basis | about (scroll) | micros | mealsplit | limits;
+//                     -PlateGoalEdit <key> opens a goal's inline editor
 import SwiftUI
 import UIKit
 
@@ -100,10 +105,11 @@ enum DebugLaunch {
         case "scanner": router.openAdd(start: .scanner)
         case "entry":
             if let e = store.summary(for: router.day).entries(.breakfast).first { router.editing = EntryRef(id: e.id) }
-        case "settings": router.todayPath = [.settings]
+        case "settings", "goals", "basis", "about", "micros", "mealsplit", "limits": router.todayPath = [.settings]
         case "nutrients": router.todayPath = [.nutrients(day: router.day)]
         case "trends": router.tab = .trends
-        case "library": router.tab = .library
+        case "library", "recipes", "foods", "recipe", "newrecipe", "picker", "ingredient", "recipedetail":
+            router.tab = .library
         case "search": router.tab = .search
         default: break
         }
