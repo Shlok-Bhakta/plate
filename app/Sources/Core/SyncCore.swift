@@ -95,6 +95,84 @@ struct LocalDatabase: Codable, Sendable {
         return result
     }
 
+    /// `reset: true` (SPEC "Server notes"): the server's database is older than this cache, so its snapshot
+    /// replaces the tables and `version` goes back to the server's. Local rows the snapshot lacks, or has an
+    /// older copy of, are kept and returned as mutations to send again, so nothing written here is lost.
+    /// Ingredient foods come before recipes, and foods before entries, so references resolve in order.
+    mutating func reset(to payload: SyncPayload) -> [Mutation] {
+        var fresh = LocalDatabase()
+        fresh.merge(payload)
+        fresh.version = payload.version
+        var resend: [Mutation] = []
+        func keep(_ local: Int, over server: Int?) -> Bool { server.map { local > $0 } ?? true }
+        let localFoods = foods.values.sorted { a, b in
+            (a.kind == .recipe ? 1 : 0, a.updatedAt) < (b.kind == .recipe ? 1 : 0, b.updatedAt)
+        }
+        for f in localFoods {
+            guard let id = f.id, keep(f.updatedAt, over: fresh.foods[id]?.updatedAt) else { continue }
+            if f.deleted && fresh.foods[id] == nil { continue }  // nothing to delete on the server
+            fresh.foods[id] = f
+            resend.append(f.deleted ? .delete(.foods, id: id, at: f.updatedAt) : .upsert(.foods, f))
+        }
+        for e in entries.values.sorted(by: { $0.updatedAt < $1.updatedAt }) {
+            guard keep(e.updatedAt, over: fresh.entries[e.id]?.updatedAt) else { continue }
+            if e.deleted && fresh.entries[e.id] == nil { continue }
+            fresh.entries[e.id] = e
+            resend.append(e.deleted ? .delete(.entries, id: e.id, at: e.updatedAt) : .upsert(.entries, e))
+        }
+        if let g = goals, keep(g.updatedAt, over: fresh.goals?.updatedAt) {
+            fresh.goals = g
+            resend.append(.upsert(.goals, g))
+        }
+        self = fresh
+        return resend
+    }
+
+    /// The food a merge tombstone points at (`merged_into`, SPEC "Server notes").
+    func mergedTarget(of id: String) -> String? {
+        guard let f = foods[id], f.deleted else { return nil }
+        return f.extra["merged_into"]?.string
+    }
+
+    /// True when the food was deleted (not merged into another), so a stale copy must not be saved again.
+    func isDeletedFood(_ id: String?) -> Bool {
+        guard let id, let f = foods[id], f.deleted else { return false }
+        return mergedTarget(of: id) == nil
+    }
+
+    /// The server kept `stored` instead of the food we sent as `sent` (a repeated source_ref). Entries and
+    /// recipes are pointed at the stored food and the sent one becomes a tombstone that redirects to it.
+    /// Returns the recipes whose components changed; they need sending again (the server only fixes entries).
+    mutating func redirectFood(_ sent: String, to stored: String) -> [Food] {
+        guard sent != stored else { return [] }
+        for (id, e) in entries where e.foodID == sent { entries[id]?.foodID = stored }
+        var recipes: [Food] = []
+        for (id, f) in foods where f.components.contains(where: { $0.foodID == sent }) {
+            var r = f
+            for i in r.components.indices where r.components[i].foodID == sent { r.components[i].foodID = stored }
+            r.updatedAt = max(nowMs(), r.updatedAt + 1)
+            foods[id] = r
+            if !r.deleted { recipes.append(r) }
+        }
+        if var dup = foods[sent] {
+            dup.deleted = true
+            dup.extra["merged_into"] = .string(stored)
+            foods[sent] = dup
+        }
+        return recipes
+    }
+
+    /// Drops a row the server refused, so the next full sync brings back the server's copy (or nothing).
+    mutating func forget(table: String, id: String) {
+        switch table {
+        case Table.foods.rawValue: foods[id] = nil
+        case Table.entries.rawValue: entries[id] = nil
+        case Table.goals.rawValue: goals = nil
+        case Table.healthDays.rawValue: healthDays[id] = nil
+        default: break
+        }
+    }
+
     /// Applies a local write (optimistic). Returns the days it touched.
     @discardableResult
     mutating func put(_ entry: Entry) -> Set<String> {
@@ -130,12 +208,32 @@ struct Outbox: Codable, Sendable {
     var isEmpty: Bool { items.isEmpty }
     var count: Int { items.count }
 
-    /// Adds a mutation. An older queued write to the same row is dropped (each mutation carries the
-    /// whole row), unless it's in flight, in which case both are kept so the newer one still goes out.
+    /// Adds a mutation. An older queued write to the same row is replaced in place (each mutation carries
+    /// the whole row), so rows still go out in the order they were first written: an ingredient before the
+    /// recipe that uses it. The new copy moves to the end only when it points at a food queued after it.
+    /// An in-flight write is never replaced; the newer one is queued behind it so it still goes out.
     mutating func enqueue(_ mutation: Mutation, protecting inFlight: Set<UUID> = []) {
         let key = mutation.key
-        items.removeAll { $0.mutation.key == key && !inFlight.contains($0.id) }
-        items.append(OutboxItem(id: UUID(), mutation: mutation, createdAt: nowMs()))
+        let item = OutboxItem(id: UUID(), mutation: mutation, createdAt: nowMs())
+        guard let i = items.firstIndex(where: { $0.mutation.key == key && !inFlight.contains($0.id) }) else {
+            items.append(item)
+            return
+        }
+        let deps = mutation.dependencies
+        if deps.isEmpty || !items[(i + 1)...].contains(where: { deps.contains($0.mutation.key) }) {
+            items[i] = item
+        } else {
+            items.remove(at: i)
+            items.append(item)
+        }
+    }
+
+    /// Queues a reset's re-sends in order. Rows already queued are skipped: the queued copy is the
+    /// latest local write of that row.
+    mutating func enqueue(contentsOf mutations: [Mutation], protecting inFlight: Set<UUID> = []) {
+        let queued = Set(items.filter { !inFlight.contains($0.id) }.map(\.mutation.key))
+        let now = nowMs()
+        items += mutations.filter { !queued.contains($0.key) }.map { OutboxItem(id: UUID(), mutation: $0, createdAt: now) }
     }
 
     func batch(max: Int = 100) -> [OutboxItem] { Array(items.prefix(max)) }

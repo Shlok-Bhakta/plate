@@ -254,7 +254,11 @@ struct BarcodeScannerView: View {
                 .font(.system(size: 15, weight: .semibold))
                 Spacer()
                 Button {
-                    Actions.log(food, servings: servings, meal: meal, day: day, source: "barcode")
+                    guard !added else { return }
+                    guard Actions.log(food, servings: servings, meal: meal, day: day, source: "barcode") != nil else {
+                        resume()
+                        return
+                    }
                     Haptics.success()
                     withAnimation(.bouncy) { added = true }
                     Task { @MainActor in
@@ -273,6 +277,7 @@ struct BarcodeScannerView: View {
                 .buttonStyle(.glassProminent)
                 .tint(Palette.accent)
                 .controlSize(.large)
+                .disabled(added)
             }
         }
         .padding(18)
@@ -398,14 +403,24 @@ struct BarcodeCaptureView: View {
     var onCode: (String?) -> Void
     @State private var status = CameraAccess.status
     @State private var manual = ""
+    /// The scanner reports a code on every detection; only the first one counts. Each presentation is a
+    /// new view, so this re-arms whenever the capture opens again.
+    @State private var fired = false
+
+    private func deliver(_ code: String?) {
+        guard !fired else { return }
+        fired = true
+        onCode(code)
+    }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             Color.black.ignoresSafeArea()
             if CameraAccess.isScannerAvailable && status == .authorized {
-                DataScannerView(paused: false, torch: false, onCode: { code, _ in
+                DataScannerView(paused: fired, torch: false, onCode: { code, _ in
+                    guard !fired else { return }
                     Haptics.medium()
-                    onCode(code)
+                    deliver(code)
                 }, onBounds: { _ in })
                 .ignoresSafeArea()
             } else {
@@ -418,7 +433,7 @@ struct BarcodeCaptureView: View {
                         .background(.white.opacity(0.12), in: Capsule())
                         .foregroundStyle(.white)
                         .padding(.horizontal, 40)
-                    Button("Use") { onCode(manual) }.buttonStyle(.glassProminent).tint(Palette.accent)
+                    Button("Use") { deliver(manual) }.buttonStyle(.glassProminent).tint(Palette.accent)
                         .disabled(manual.isEmpty)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -53,6 +53,16 @@ struct GoalBadge: View {
 }
 
 enum GoalStep {
+    /// The most a target can be set to, so a typo can't store an absurd goal (or overflow a format).
+    static func maximum(_ key: String) -> Double {
+        switch key {
+        case "kcal": 10_000
+        case "water": 10_000
+        case "protein", "carbs", "fat", "fiber", "sugar", "added_sugar", "sat_fat": 2_000
+        default: 100_000
+        }
+    }
+
     /// A comfortable step for a target's size and unit.
     static func size(_ key: String, value: Double) -> Double {
         switch key {
@@ -154,11 +164,13 @@ struct GoalTargetRow: View {
                         .multilineTextAlignment(.trailing)
                         .numberFont(22, .semibold, relativeTo: .title2)
                         .fixedSize()
-                        .onChange(of: text) { _, t in if let v = parse(t) { value = isWater ? v * 1000 : v } }
+                        .onChange(of: text) { _, t in
+                            if let v = parse(t) { value = min(GoalStep.maximum(key), isWater ? v * 1000 : v) }
+                        }
                     Text(unit).font(.subheadline).foregroundStyle(.secondary)
                 }
                 .frame(minWidth: 96)
-                stepButton("plus") { set(value + step) }
+                stepButton("plus") { set(min(GoalStep.maximum(key), value + step)) }
                 Spacer(minLength: 8)
                 Button("Set") { commit() }
                     .buttonStyle(.bordered)
@@ -190,7 +202,9 @@ struct GoalTargetRow: View {
         .foregroundStyle(.primary)
     }
 
-    private func parse(_ t: String) -> Double? { Double(t.replacingOccurrences(of: ",", with: ".")).flatMap { $0 >= 0 ? $0 : nil } }
+    private func parse(_ t: String) -> Double? {
+        Double(t.replacingOccurrences(of: ",", with: ".")).flatMap { $0 >= 0 && $0.isFinite ? $0 : nil }
+    }
 
     private func set(_ v: Double) {
         value = (v / step).rounded() * step
@@ -209,7 +223,7 @@ struct GoalTargetRow: View {
     }
 
     private func commit() {
-        let v = NutritionMath.round3(value)
+        let v = NutritionMath.round3(min(value, GoalStep.maximum(key)))
         guard v > 0 else { return }
         let key = key, isWater = isWater
         store.updateGoals { g in

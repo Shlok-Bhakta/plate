@@ -38,7 +38,7 @@ enum NutritionMath {
     }
 
     static func percent(_ amount: Double?, of target: Double?) -> Int? {
-        fraction(amount, of: target).map { Int(($0 * 100).rounded()) }
+        fraction(amount, of: target).map { Int(saturating: ($0 * 100).rounded()) }
     }
 
     /// Exponentially weighted moving average (DESIGN 4.6 weight trend, alpha 0.1).
@@ -125,11 +125,21 @@ extension Food {
         }
     }
 
-    /// Servings for `amount` of `unit`.
+    /// Whether `unit` can be converted to servings (grams, ounces and portions need the serving weight).
+    func offers(_ unit: AmountUnit) -> Bool { unit == .serving || amountUnits.contains(unit) }
+
+    /// The amount and unit to keep when the food no longer offers `unit` (its serving weight went away):
+    /// one serving, so grams are never counted as servings.
+    func normalized(amount: Double, unit: AmountUnit) -> (amount: Double, unit: AmountUnit) {
+        offers(unit) ? (amount, unit) : (1, .serving)
+    }
+
+    /// Servings for `amount` of `unit`. A unit that needs the missing serving weight falls back to one serving.
     func servings(amount: Double, unit: AmountUnit) -> Double {
-        if unit == .serving { return amount }
-        guard let g = grams(per: unit), let per = servingGrams else { return amount }
-        return amount * g / per
+        let n = normalized(amount: amount, unit: unit)
+        if n.unit == .serving { return n.amount }
+        guard let g = grams(per: n.unit), let per = servingGrams else { return 1 }
+        return n.amount * g / per
     }
 
     /// The amount of `unit` that keeps the same total grams as `servings` (unit changes keep weight).
@@ -286,7 +296,7 @@ struct NutrientAverage: Sendable, Equatable {
     /// Days where some entries lacked the nutrient (the average is then a minimum).
     var partialDays: Int
     var fraction: Double { target > 0 ? average / target : 0 }
-    var percent: Int { Int((fraction * 100).rounded()) }
+    var percent: Int { Int(saturating: (fraction * 100).rounded()) }
 }
 
 /// One food's contribution to a nutrient, for "Today's sources".
@@ -370,7 +380,7 @@ enum TrendMath {
     /// the logged days (and at least two), so rows aren't mostly empty cells.
     static func heatmapKeys(_ summaries: [DaySummary], goals: Goals, count: Int = 12, minCoverage: Double = 0.4) -> [String] {
         let logged = summaries.filter { !$0.isEmpty }.count
-        let need = max(2, Int((Double(logged) * minCoverage).rounded(.up)))
+        let need = max(2, Int(saturating: (Double(logged) * minCoverage).rounded(.up)))
         let scored = Nutrients.all.compactMap { info -> (key: String, short: Double, frac: Double)? in
             guard !insightSkip.contains(info.key), !goals.isLimit(info.key), let target = goals.target(info.key) else { return nil }
             let withData = summaries.filter { !$0.isEmpty && ($0.coverage[info.key] ?? 0) > 0 }

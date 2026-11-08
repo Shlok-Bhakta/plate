@@ -81,6 +81,8 @@ final class Store {
     @ObservationIgnored private var usage: [String: (count: Int, meals: [Meal: Int], last: Entry)] = [:]
     @ObservationIgnored private var inFlight: Set<UUID> = []
     @ObservationIgnored private var flushing = false
+    /// Set when the server refused a write; the flush ends with a full sync.
+    @ObservationIgnored private var needsFullSync = false
     @ObservationIgnored private var flushBackoff = Backoff()
     @ObservationIgnored private var retryTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
@@ -130,7 +132,14 @@ final class Store {
     func summary(for day: String) -> DaySummary { summaries[day] ?? DaySummary(day: day, entries: []) }
 
     func entry(id: String) -> Entry? { db.entries[id].flatMap { $0.deleted ? nil : $0 } }
-    func food(id: String?) -> Food? { id.flatMap { foods[$0] } }
+    /// A live food by id, following a merge tombstone to the food the server kept.
+    func food(id: String?) -> Food? {
+        guard let id else { return nil }
+        if let f = foods[id] { return f }
+        return db.mergedTarget(of: id).flatMap { foods[$0] }
+    }
+    /// The food was deleted (here or elsewhere), so a stale screen must not save it again.
+    func isDeletedFood(_ id: String?) -> Bool { db.isDeletedFood(id) }
     func healthDay(_ day: String) -> HealthDay? { healthDays[day] }
 
     var favorites: [Food] { foodList.filter(\.favorite) }
@@ -198,8 +207,18 @@ final class Store {
     // MARK: - Writing (optimistic)
 
     /// Saves an unsaved search result (id nil) as a food, reusing an existing one with the same source_ref.
-    func materialize(_ food: Food) -> Food {
-        if let id = food.id, foods[id] != nil { return foods[id]! }
+    /// Returns nil for a deleted food: a stale detail screen must not bring it back.
+    func materialize(_ food: Food) -> Food? {
+        if let id = food.id {
+            if let live = self.food(id: id) { return live }
+            if db.isDeletedFood(id) { return nil }
+            if let target = db.mergedTarget(of: id) {
+                // The server kept another food; log against it until its row arrives.
+                var f = food
+                f.id = target
+                return f
+            }
+        }
         if let ref = food.sourceRef, let existing = foodList.first(where: { $0.sourceRef == ref }) { return existing }
         var f = food
         if f.id == nil { f.id = UUID().uuidString.lowercased() }
@@ -211,9 +230,10 @@ final class Store {
         return f
     }
 
+    /// nil when the food was deleted.
     @discardableResult
-    func log(_ food: Food, servings: Double, meal: Meal, day: String, source: String = "app") -> Entry {
-        let saved = materialize(food)
+    func log(_ food: Food, servings: Double, meal: Meal, day: String, source: String = "app") -> Entry? {
+        guard let saved = materialize(food) else { return nil }
         let entry = saved.entry(servings: servings, meal: meal, day: day, source: source)
         write([entry])
         return entry
@@ -272,22 +292,28 @@ final class Store {
         write(copies)
     }
 
-    func save(food: Food) {
-        guard food.id != nil else { return }
+    /// Saves a food. A deleted food is refused (returns false) unless `restoring` it (undo of a delete).
+    @discardableResult
+    func save(food: Food, restoring: Bool = false) -> Bool {
+        guard food.id != nil else { return false }
+        if !restoring && db.isDeletedFood(food.id) { return false }
         var f = food
+        if restoring { f.deleted = false }
         f.updatedAt = max(nowMs(), (foods[f.id!]?.updatedAt ?? 0) + 1)
         db.put(f)
         enqueue(.upsert(.foods, f))
         rebuildFoods()
         afterWrite()
+        return true
     }
 
+    /// nil when the food was deleted.
     @discardableResult
-    func setFavorite(_ food: Food, _ favorite: Bool) -> Food {
-        var f = materialize(food)
+    func setFavorite(_ food: Food, _ favorite: Bool) -> Food? {
+        guard var f = materialize(food) else { return nil }
         f.favorite = favorite
-        save(food: f)
-        return foods[f.id ?? ""] ?? f
+        guard save(food: f) else { return nil }
+        return self.food(id: f.id) ?? f
     }
 
     func deleteFood(id: String) {
@@ -388,9 +414,11 @@ final class Store {
         var first = true
         while !Task.isCancelled {
             do {
-                let payload = try await api.sync(since: version, wait: first ? 0 : 25)
+                let wait = first ? 0 : 25
+                let started = Date()
+                let payload = try await api.sync(since: version, wait: wait)
                 if Task.isCancelled { break }
-                apply(payload)
+                let changed = apply(payload)
                 first = false
                 backoff.reset()
                 isOnline = true
@@ -398,6 +426,10 @@ final class Store {
                 isLive = true
                 lastSyncAt = Date()
                 if !outbox.isEmpty { await flush() }
+                // A long-poll that comes straight back with nothing new would spin; pace it.
+                if wait > 0 && !changed && Date().timeIntervalSince(started) < 1 {
+                    try? await Task.sleep(for: .seconds(2))
+                }
             } catch is CancellationError {
                 break
             } catch APIError.unauthorized {
@@ -444,11 +476,11 @@ final class Store {
                 let result = try await api.mutations(batch.map(\.mutation))
                 inFlight = []
                 outbox.remove(ids)
+                handle(result, sent: batch)
                 persistOutbox()
                 flushBackoff.reset()
                 isOnline = true
                 authFailed = false
-                _ = result
             } catch APIError.unauthorized {
                 inFlight = []
                 authFailed = true
@@ -466,6 +498,58 @@ final class Store {
                 scheduleRetry()
                 return
             }
+        }
+        if needsFullSync {
+            needsFullSync = false
+            await fullSync()
+        }
+    }
+
+    /// Applies `ids` (the server kept an existing food for one we sent) and `errors` (rows it refused).
+    /// Refused rows are already out of the outbox, so they can't wedge it; the local optimistic copies are
+    /// dropped and a full sync brings back the server's copies.
+    private func handle(_ result: MutationsResult, sent batch: [OutboxItem]) {
+        var redirected = false
+        for (sent, stored) in result.ids where sent != stored {
+            guard batch.contains(where: { $0.mutation.key == "\(Table.foods.rawValue)/\(sent)" }) else { continue }
+            for recipe in db.redirectFood(sent, to: stored) { outbox.enqueue(.upsert(.foods, recipe), protecting: inFlight) }
+            redirected = true
+        }
+        var refused: [(name: String, error: String)] = []
+        for failure in result.errors where batch.indices.contains(failure.index) {
+            let m = batch[failure.index].mutation
+            guard let id = m.row.object?["id"]?.string else { continue }
+            refused.append((rowName(m.table, id) ?? m.row.object?["name"]?.string ?? "a change", failure.error))
+            db.forget(table: m.table, id: id)
+        }
+        guard redirected || !refused.isEmpty else { return }
+        rebuildAll()
+        scheduleSave()
+        if let first = refused.first {
+            needsFullSync = true
+            print("Plate: server refused \(refused.count) mutations: \(refused)")
+            let text = refused.count == 1 ? "Couldn't save \(first.name): \(first.error)"
+                : "Couldn't save \(refused.count) changes: \(first.error)"
+            Toasts.shared.message(text, symbol: "exclamationmark.triangle.fill")
+        }
+    }
+
+    private func rowName(_ table: String, _ id: String) -> String? {
+        switch table {
+        case Table.foods.rawValue: db.foods[id]?.name
+        case Table.entries.rawValue: db.entries[id]?.name
+        case Table.goals.rawValue: "goals"
+        default: nil
+        }
+    }
+
+    /// Everything from version 0, merged last-writer-wins (after the server refused a write).
+    private func fullSync() async {
+        guard let api else { return }
+        do {
+            apply(try await api.sync(since: 0, wait: 0))
+        } catch {
+            print("Plate: full sync failed: \(error)")
         }
     }
 
@@ -496,7 +580,8 @@ final class Store {
             return nil
         }
         let found = try await api.barcode(barcode)
-        if let f = found, let id = f.id {
+        if let f = found, let id = f.id, !db.isDeletedFood(id),
+           LWW.incomingWins(incoming: f.updatedAt, local: db.foods[id]?.updatedAt) {
             db.put(f)
             foods[id] = f
             rebuildFoods()
@@ -511,7 +596,11 @@ final class Store {
 
     // MARK: - Merging and indexes
 
-    private func apply(_ payload: SyncPayload) {
+    /// Returns whether anything changed (rows or the version).
+    @discardableResult
+    private func apply(_ payload: SyncPayload) -> Bool {
+        if payload.reset { return applyReset(payload) }
+        let before = db.version
         let wasEmpty = db.version == 0
         let result = db.merge(payload)
         version = db.version
@@ -526,6 +615,24 @@ final class Store {
             arrivals = arrivals.filter { now.timeIntervalSince($0.value) < 5 }
         }
         if !result.isEmpty { scheduleSave() }
+        return !result.isEmpty || db.version != before
+    }
+
+    /// The server's database is behind ours (restored from a backup): take its snapshot and version, and
+    /// send again whatever this phone has that the snapshot lacks or has older.
+    private func applyReset(_ payload: SyncPayload) -> Bool {
+        let resend = db.reset(to: payload)
+        print("Plate: sync reset to version \(payload.version), sending \(resend.count) local rows again")
+        if !isDemo && !resend.isEmpty {
+            outbox.enqueue(contentsOf: resend, protecting: inFlight)
+            persistOutbox()
+        }
+        arrivals = [:]
+        hasData = true
+        rebuildAll()
+        scheduleSave()
+        if !resend.isEmpty { Task { await flush() } }
+        return true
     }
 
     /// `-PlateState loading`: show the first-launch placeholder.

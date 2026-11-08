@@ -26,7 +26,7 @@ struct TodayView: View {
     @State private var shift = DayShift()
 
     private var day: String { router.day }
-    private var today: String { Days.today }
+    private var today: String { router.today }
 
     var body: some View {
         @Bindable var router = router

@@ -32,6 +32,8 @@ final class Router {
     var tab: AppTab = .today
     /// The day selected in Today; the Quick Log bar logs to it.
     var day = Days.today
+    /// Today's key as of the last check. Views read it so they redraw when the day rolls over.
+    private(set) var today = Days.today
     var add: AddRequest?
     var editing: EntryRef?
     var todayPath: [TodayRoute] = []
@@ -40,6 +42,15 @@ final class Router {
 
     /// The meal the Quick Log bar logs to, from the time of day.
     var logMeal: Meal { Days.meal() }
+
+    /// After midnight (or a clock or time zone change) a selection that was on today moves to the new today,
+    /// so the app never keeps logging to yesterday.
+    func rollDayIfNeeded() {
+        let now = Days.today
+        guard now != today else { return }
+        if day == today { day = now }
+        today = now
+    }
 
     func openAdd(meal: Meal? = nil, day: String? = nil, start: AddStart = .search, sourceID: String = "quicklog") {
         add = AddRequest(meal: meal ?? logMeal, day: day ?? self.day, start: start, sourceID: sourceID)
@@ -89,7 +100,22 @@ struct RootView: View {
         }
         .environment(\.zoomNamespace, zoom)
         .onChange(of: phase, initial: true) { _, now in
+            if now == .active { router.rollDayIfNeeded() }
             store.setActive(now == .active)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in router.rollDayIfNeeded() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            router.rollDayIfNeeded()
+        }
+        .task(id: router.today) {
+            // Midnight in America/Chicago, which the system's day-change notice misses on a phone in another zone.
+            while !Task.isCancelled {
+                let midnight = Days.calendar.startOfDay(for: Days.date(Days.add(1, to: router.today)))
+                let wait = min(3600, max(1, midnight.timeIntervalSince(Days.now()) + 1))
+                try? await Task.sleep(for: .seconds(wait))
+                guard !Task.isCancelled else { return }
+                router.rollDayIfNeeded()
+            }
         }
     }
 }
@@ -116,7 +142,7 @@ struct QuickLogBar: View {
 
     private var expanded: Bool { placement != .inline }
     private var meal: Meal { router.logMeal }
-    private var isToday: Bool { router.day == Days.today }
+    private var isToday: Bool { router.day == router.today }
 
     private var title: String {
         isToday ? "Log \(meal.noun)" : "Log to \(Days.weekdayShort(router.day))"

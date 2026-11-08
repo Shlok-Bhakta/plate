@@ -44,13 +44,15 @@ enum Fmt {
 
     /// Servings and other amounts without trailing zeros: 1, 1.5, 0.25.
     static func trim(_ x: Double) -> String {
+        guard x.isFinite else { return missing }
         let r = (x * 100).rounded() / 100
-        if r == r.rounded() { return String(Int(r)) }
+        if r == r.rounded(), abs(r) < 1e15 { return String(Int(r)) }
         return r.formatted(.number.precision(.fractionLength(0...2)).grouping(.never).locale(Locale(identifier: "en_US_POSIX")))
     }
 
     /// "1.5" written as a friendly fraction where one fits: ½, 1½, ¼.
     static func servings(_ x: Double) -> String {
+        guard x.isFinite, abs(x) < 1e15 else { return trim(x) }
         let whole = Int(x.rounded(.down))
         let frac = x - Double(whole)
         let glyph: String? = switch (frac * 100).rounded() {

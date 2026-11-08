@@ -24,7 +24,31 @@ enum APIError: Error, Equatable, LocalizedError {
     }
 }
 
-struct MutationsResult: Decodable, Sendable { var version: Int; var applied: Int }
+/// `POST /v1/mutations` response (SPEC "Server notes"): `ids` maps a sent id to the stored one when the
+/// server kept an existing food, and `errors` lists the mutations it skipped.
+struct MutationsResult: Decodable, Sendable {
+    struct Failure: Decodable, Sendable {
+        var index: Int
+        var error: String
+        init(from decoder: Decoder) throws {
+            let r = try RowReader(decoder)
+            index = r.int("index") ?? -1
+            error = r.string("error") ?? "rejected by the server"
+        }
+    }
+    var version: Int
+    var applied: Int
+    var ids: [String: String] = [:]
+    var errors: [Failure] = []
+
+    init(from decoder: Decoder) throws {
+        let r = try RowReader(decoder)
+        version = r.int("version") ?? 0
+        applied = r.int("applied") ?? 0
+        ids = r.value("ids") ?? [:]
+        errors = r.value("errors") ?? []
+    }
+}
 
 struct APIClient: Sendable {
     let base: URL

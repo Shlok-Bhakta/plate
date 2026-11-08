@@ -15,6 +15,8 @@ struct ToastModel: Equatable {
     var shownAt = Date()
     /// A custom trailing action ("Undo" for food edits, "Log a serving" after saving a recipe).
     var action: ToastAction?
+    /// Set on "Logged …" toasts, the only ones later food logs stack onto (never water or a delete).
+    var stacksLogs = false
     var hasUndo: Bool { !created.isEmpty || !deleted.isEmpty || action != nil }
 }
 
@@ -53,7 +55,7 @@ final class Toasts {
         guard !entries.isEmpty else { return }
         let kcal = entries.compactMap(\.kcal).reduce(0, +)
         var model: ToastModel
-        if var stacked = current, !stacked.created.isEmpty, Date().timeIntervalSince(stacked.shownAt) < 4 {
+        if var stacked = current, stacked.stacksLogs, !stacked.created.isEmpty, Date().timeIntervalSince(stacked.shownAt) < 4 {
             stacked.count += entries.count
             stacked.kcal += kcal
             stacked.created += entries.map(\.id)
@@ -63,7 +65,7 @@ final class Toasts {
         } else {
             let name = entries.count == 1 ? entries[0].name : "\(entries.count) items"
             model = ToastModel(text: "Logged \(name) · \(Fmt.kcal(kcal)) kcal", count: entries.count, kcal: kcal,
-                               created: entries.map(\.id))
+                               created: entries.map(\.id), stacksLogs: true)
         }
         if let hit = proteinHit {
             model.isProtein = true
@@ -106,9 +108,14 @@ final class Toasts {
 enum Actions {
     static var store: Store { Store.shared }
 
+    /// nil (with a toast) when the food was deleted.
     @discardableResult
-    static func log(_ food: Food, servings: Double, meal: Meal, day: String, source: String = "app") -> Entry {
-        let e = store.log(food, servings: servings, meal: meal, day: day, source: source)
+    static func log(_ food: Food, servings: Double, meal: Meal, day: String, source: String = "app") -> Entry? {
+        guard let e = store.log(food, servings: servings, meal: meal, day: day, source: source) else {
+            Haptics.warning()
+            Toasts.shared.message("This food was deleted", symbol: "trash.fill")
+            return nil
+        }
         finishLog([e])
         return e
     }

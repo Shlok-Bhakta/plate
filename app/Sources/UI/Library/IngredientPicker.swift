@@ -95,7 +95,11 @@ struct IngredientPickerSheet: View {
     private func add(_ food: Food, unit: AmountUnit = .serving, amount: Double = 1) {
         guard let ing = draft.add(food, unit: unit, amount: amount, store: store) else {
             Haptics.warning()
-            Toasts.shared.message("A recipe can't include itself", symbol: "exclamationmark.circle.fill")
+            if store.isDeletedFood(food.id) {
+                Toasts.shared.message("This food was deleted", symbol: "trash.fill")
+            } else {
+                Toasts.shared.message("A recipe can't include itself", symbol: "exclamationmark.circle.fill")
+            }
             return
         }
         added.append(ing.id)

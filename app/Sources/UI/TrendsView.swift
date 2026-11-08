@@ -203,7 +203,7 @@ struct TrendDetailView: View {
             return avgText(avg.map(Fmt.grams) ?? Fmt.missing, avg == nil ? "" : " g")
         case .macros:
             let s = TrendMath.macroSplit(data.summaries)
-            return avgText("P \(Int((s.protein * 100).rounded())) · C \(Int((s.carbs * 100).rounded())) · F \(Int((s.fat * 100).rounded()))", " %", prefix: "")
+            return avgText("P \(Int(saturating: (s.protein * 100).rounded())) · C \(Int(saturating: (s.carbs * 100).rounded())) · F \(Int(saturating: (s.fat * 100).rounded()))", " %", prefix: "")
         case .weight:
             return avgText(data.weights.last.map { kgText($0.trend) } ?? Fmt.missing, " kg", prefix: "trend ")
         case .activity:

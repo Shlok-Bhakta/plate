@@ -98,7 +98,7 @@ struct MacrosCard: View {
                             HStack(spacing: 5) {
                                 Circle().fill(Palette.fill(m.key)).frame(width: 8, height: 8)
                                 Text(m.name).font(.subheadline.weight(.semibold)).foregroundStyle(Palette.ink(m.key))
-                                Text(data.logged.isEmpty ? Fmt.missing : "\(Int((shares[i] * 100).rounded()))%")
+                                Text(data.logged.isEmpty ? Fmt.missing : "\(Int(saturating: (shares[i] * 100).rounded()))%")
                                     .numberFont(15, .medium, relativeTo: .subheadline)
                                     .foregroundStyle(.secondary)
                             }
@@ -255,7 +255,7 @@ struct ProteinChart: View {
                                 Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(Palette.proteinInk)
                             }
                         }
-                        if let target { Text("\(Int((g / target * 100).rounded()))% of goal").font(.caption).foregroundStyle(.secondary) }
+                        if let target { Text("\(Int(saturating: (g / target * 100).rounded()))% of goal").font(.caption).foregroundStyle(.secondary) }
                     } else {
                         Text("Nothing logged").font(.subheadline).foregroundStyle(.secondary)
                     }

@@ -18,6 +18,8 @@ struct FoodDetailView: View {
     @State private var savedID: String?
     @State private var favoriteBounce = 0
     @State private var sheet: FoodSheet?
+    /// Set when this screen deletes the food itself, so it doesn't also say "This food was deleted".
+    @State private var deletingSelf = false
 
     private enum FoodSheet: Identifiable {
         case edit(Food), copy(Food), recipe(Food)
@@ -31,6 +33,8 @@ struct FoodDetailView: View {
     }
 
     private var current: Food { store.food(id: savedID ?? food.id) ?? food }
+    /// Deleted here, in Library, or on another device while this screen was open.
+    private var wasDeleted: Bool { store.isDeletedFood(savedID ?? food.id) }
     private var servings: Double { current.servings(amount: amount, unit: unit) }
     private var scaled: NutrientMap { current.nutrients(servings: servings) }
 
@@ -53,6 +57,12 @@ struct FoodDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) { addButton }
         .toolbar { toolbar }
+        .onChange(of: wasDeleted, initial: true) { _, gone in
+            guard gone, !deletingSelf else { return }
+            Haptics.warning()
+            Toasts.shared.message("This food was deleted", symbol: "trash.fill")
+            dismiss()
+        }
         .sheet(item: $sheet) { s in
             NavigationStack {
                 switch s {
@@ -113,7 +123,10 @@ struct FoodDetailView: View {
                 onLogged()
                 return
             }
-            let e = Actions.log(current, servings: servings, meal: meal, day: day, source: source)
+            guard let e = Actions.log(current, servings: servings, meal: meal, day: day, source: source) else {
+                dismiss()
+                return
+            }
             savedID = e.foodID
             onLogged()
         } label: {
@@ -134,7 +147,7 @@ struct FoodDetailView: View {
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .topBarTrailing) {
             Button {
-                let f = store.setFavorite(current, !current.favorite)
+                guard let f = store.setFavorite(current, !current.favorite) else { return }
                 savedID = f.id
                 favoriteBounce += 1
                 Haptics.light()
@@ -157,6 +170,7 @@ struct FoodDetailView: View {
                 if let id = current.id, store.food(id: id) != nil {
                     Divider()
                     Button(role: .destructive) {
+                        deletingSelf = true
                         store.deleteFood(id: id)
                         dismiss()
                     } label: { Label("Delete food", systemImage: "trash") }
@@ -286,6 +300,11 @@ struct AmountCard: View {
             }
         }
         .card()
+        .onChange(of: food.amountUnits, initial: true) { _, _ in
+            // The serving weight went away (edited here or elsewhere): grams can't be counted as servings.
+            let n = food.normalized(amount: amount, unit: unit)
+            if n.unit != unit { unit = n.unit; amount = n.amount }
+        }
     }
 
     private var stepper: some View {
@@ -312,7 +331,7 @@ struct AmountCard: View {
             }
             .numberFont(20, .semibold, relativeTo: .title3)
             .frame(minWidth: 64)
-            stepButton("plus") { amount = ((amount + step) / step).rounded() * step }
+            stepButton("plus") { amount = min(maxAmount, ((amount + step) / step).rounded() * step) }
         }
         .sensoryFeedback(.selection, trigger: amount)
         .accessibilityElement(children: .ignore)
@@ -320,7 +339,7 @@ struct AmountCard: View {
         .accessibilityValue("\(Fmt.trim(amount)) \(food.unitLabel(unit))")
         .accessibilityAdjustableAction { dir in
             switch dir {
-            case .increment: amount += step
+            case .increment: amount = min(maxAmount, amount + step)
             case .decrement: amount = max(step, amount - step)
             default: break
             }
@@ -336,9 +355,15 @@ struct AmountCard: View {
         .buttonStyle(.plain)
     }
 
+    /// The most an amount can be: 100 servings or portions, 10 kg, or about the same weight in ounces.
+    private static func limit(_ unit: AmountUnit) -> Double {
+        switch unit { case .grams: 10_000; case .ounces: 350; default: 100 }
+    }
+    private var maxAmount: Double { Self.limit(unit) }
+
     private func commit() {
-        if let v = Double(text.replacingOccurrences(of: ",", with: ".")), v > 0 {
-            withAnimation(.snappy) { amount = v }
+        if let v = Double(text.replacingOccurrences(of: ",", with: ".")), v > 0, v.isFinite {
+            withAnimation(.snappy) { amount = min(v, maxAmount) }
         }
         typing = false
     }
@@ -350,7 +375,7 @@ struct AmountCard: View {
         if new == .grams { next = next.rounded() } else { next = (next * 100).rounded() / 100 }
         withAnimation(.snappy) {
             unit = new
-            amount = max(next, new == .grams ? 1 : 0.05)
+            amount = min(Self.limit(new), max(next, new == .grams ? 1 : 0.05))
         }
     }
 }

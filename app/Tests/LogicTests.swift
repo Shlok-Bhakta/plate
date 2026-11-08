@@ -27,7 +27,13 @@ check(near(yogurt.amount(servings: 1, in: .ounces), 170 / 28.349523125), "ounces
 check(yogurt.amountUnits == [.serving, .portion(0), .grams, .ounces], "unit menu order")
 let noWeight = Food(id: "n", name: "Mystery", nutrients: ["kcal": 100])
 check(noWeight.amountUnits == [.serving], "no gram weight: servings only")
-check(near(noWeight.servings(amount: 50, unit: .grams), 50), "no weight: grams fall back to the raw amount")
+check(near(noWeight.servings(amount: 50, unit: .grams), 1) && near(noWeight.servings(amount: 3, unit: .ounces), 1),
+      "no weight: grams and ounces fall back to one serving, never counted as servings")
+check(near(noWeight.servings(amount: 2, unit: .portion(0)), 1), "no weight: a portion falls back to one serving")
+check(noWeight.normalized(amount: 150, unit: .grams) == (1, .serving) && noWeight.normalized(amount: 2.5, unit: .serving) == (2.5, .serving),
+      "normalized keeps servings and drops units that need a weight")
+check(yogurt.normalized(amount: 150, unit: .grams) == (150, .grams) && !noWeight.offers(.grams) && yogurt.offers(.ounces),
+      "a food with a weight keeps grams")
 let rescaled = e1.rescaled(servings: 3)
 check(near(rescaled.kcal, 270) && near(rescaled.grams, 510) && rescaled.servings == 3, "rescale entry snapshot")
 check(e1.rescaled(servings: 0).servings == 1.5, "non-positive servings are ignored")
@@ -155,6 +161,59 @@ server.updatedAt = 800; server.name = "server"
 db.merge(SyncPayload(version: 13, entries: [server]))
 check(db.entries["local"]?.updatedAt == 900, "a newer optimistic local write survives an older server copy")
 
+// Reset: the server's database is behind ours (SPEC "Server notes")
+var ahead = LocalDatabase()
+var keptFood = Food(id: "kept", name: "Server copy older", nutrients: ["kcal": 1]); keptFood.updatedAt = 100
+var serverFood = keptFood; serverFood.name = "server"; serverFood.updatedAt = 50
+var onlyLocal = Food(id: "local-only", name: "Only here", nutrients: [:]); onlyLocal.updatedAt = 10
+var localRecipe = Food(id: "local-recipe", kind: .recipe, name: "Recipe", nutrients: [:]); localRecipe.updatedAt = 5
+localRecipe.components = [Component(foodID: "local-only", servings: 1)]
+var serverNewer = Food(id: "srv", name: "server newer", nutrients: [:]); serverNewer.updatedAt = 500
+var localOlder = serverNewer; localOlder.name = "local older"; localOlder.updatedAt = 400
+var goneHere = Food(id: "gone", name: "deleted here only", nutrients: [:]); goneHere.updatedAt = 7; goneHere.deleted = true
+for f in [keptFood, onlyLocal, localRecipe, localOlder, goneHere] { ahead.put(f) }
+var localEntry = Entry(id: "le", day: day, meal: .lunch, foodID: "local-only", name: "entry", nutrients: [:]); localEntry.updatedAt = 1
+ahead.put(localEntry)
+ahead.merge(SyncPayload(version: 900))
+let resetJSON = #"{"version":40,"reset":true,"foods":[]}"#
+check(try! JSONDecoder().decode(SyncPayload.self, from: Data(resetJSON.utf8)).reset, "reset decodes")
+check(!(try! JSONDecoder().decode(SyncPayload.self, from: Data(#"{"version":3}"#.utf8))).reset, "reset defaults to false")
+let resend = ahead.reset(to: SyncPayload(version: 40, reset: true, foods: [serverFood, serverNewer]))
+check(ahead.version == 40, "a reset takes the server's version, so the next poll isn't ahead again")
+check(ahead.foods["kept"]?.name == "Server copy older" && ahead.foods["srv"]?.name == "server newer" && ahead.foods["gone"] == nil,
+      "local rows newer than the snapshot are kept, older ones lose, local-only tombstones are dropped")
+check(resend.map(\.key) == ["foods/local-only", "foods/kept", "foods/local-recipe", "entries/le"],
+      "re-sends rows missing from or older in the snapshot, ingredients before recipes before entries: \(resend.map(\.key))")
+check(resend.allSatisfy { $0.op == "upsert" } && ahead.entries["le"] != nil, "re-sent as upserts, kept locally")
+
+// ids: the server kept an existing food for one we sent
+var merging = LocalDatabase()
+var dupFood = Food(id: "dup", name: "Banana", nutrients: ["kcal": 105], sourceRef: "usda:1"); dupFood.updatedAt = 10
+var usesDup = Food(id: "r1", kind: .recipe, name: "Smoothie", nutrients: [:]); usesDup.updatedAt = 10
+usesDup.components = [Component(foodID: "dup", servings: 1), Component(foodID: "milk", servings: 1)]
+merging.put(dupFood); merging.put(usesDup)
+merging.put(Entry(id: "de", day: day, meal: .snack, foodID: "dup", name: "Banana", nutrients: ["kcal": 105]))
+let resent = merging.redirectFood("dup", to: "orig")
+check(merging.entries["de"]?.foodID == "orig", "entries point at the stored food")
+check(resent.map(\.id) == ["r1"] && merging.foods["r1"]?.components.map(\.foodID) == ["orig", "milk"]
+      && (merging.foods["r1"]?.updatedAt ?? 0) > 10, "recipes are repointed and returned to send again")
+check(merging.foods["dup"]?.deleted == true && merging.mergedTarget(of: "dup") == "orig" && !merging.isDeletedFood("dup"),
+      "the local duplicate becomes a redirecting tombstone, not a deleted food")
+check(merging.redirectFood("orig", to: "orig").isEmpty, "same id: nothing to do")
+merging.forget(table: "entries", id: "de")
+merging.forget(table: "foods", id: "r1")
+check(merging.entries["de"] == nil && merging.foods["r1"] == nil, "a refused row is dropped so a full sync restores the server's copy")
+
+// A deleted food stays deleted (a stale Food detail must not save it again)
+var tomb = LocalDatabase()
+var deletedFood = Food(id: "del", name: "Old", nutrients: [:]); deletedFood.deleted = true
+tomb.put(deletedFood)
+let serverMergeTomb = try! JSONDecoder().decode(Food.self, from: Data(#"{"id":"m","deleted":true,"updated_at":5,"merged_into":"keep"}"#.utf8))
+tomb.merge(SyncPayload(version: 1, foods: [serverMergeTomb]))
+check(tomb.isDeletedFood("del") && !tomb.isDeletedFood("m") && !tomb.isDeletedFood("unknown") && !tomb.isDeletedFood(nil),
+      "deleted vs merged vs unknown foods")
+check(tomb.mergedTarget(of: "m") == "keep" && tomb.mergedTarget(of: "del") == nil, "merge tombstones redirect")
+
 // Cache round trip
 let cacheData = try! JSONEncoder().encode(db)
 let restored = try! JSONDecoder().decode(LocalDatabase.self, from: cacheData)
@@ -174,6 +233,36 @@ outbox.enqueue(Mutation.upsert(.entries, row3), protecting: inFlight)
 check(outbox.count == 2, "an in-flight write is kept, so the newer one still goes out")
 outbox.enqueue(Mutation.delete(.foods, id: "f1", at: 5))
 check(outbox.items.last?.mutation.key == "foods/f1" && outbox.items.last?.mutation.op == "delete", "delete mutation")
+// Coalescing keeps the queued write's place
+var ordered = Outbox()
+var ea = row; ea.id = "a"
+var eb = row; eb.id = "b"
+ordered.enqueue(.upsert(.entries, ea))
+ordered.enqueue(.upsert(.entries, eb))
+ea.name = "a edited"
+ordered.enqueue(.upsert(.entries, ea))
+check(ordered.items.map(\.mutation.key) == ["entries/a", "entries/b"] && ordered.items[0].mutation.row.object?["name"]?.string == "a edited",
+      "a coalesced write replaces the queued one in place")
+var ingredient = Food(id: "ing", name: "Oats", nutrients: [:])
+var recipe = Food(id: "rec", kind: .recipe, name: "Porridge", nutrients: [:])
+var deps = Outbox()
+deps.enqueue(.upsert(.foods, ingredient))
+recipe.components = [Component(foodID: "ing", servings: 1)]
+deps.enqueue(.upsert(.foods, recipe))
+ingredient.name = "Rolled oats"
+deps.enqueue(.upsert(.foods, ingredient))
+check(deps.items.map(\.mutation.key) == ["foods/ing", "foods/rec"], "an edited ingredient still goes out before its recipe")
+var later = Outbox()
+let plainRecipe = Food(id: "rec", kind: .recipe, name: "Porridge", nutrients: [:])
+later.enqueue(.upsert(.foods, plainRecipe))
+later.enqueue(.upsert(.foods, ingredient))
+later.enqueue(.upsert(.foods, recipe))
+check(later.items.map(\.mutation.key) == ["foods/ing", "foods/rec"], "a recipe that now uses a newer queued food moves behind it")
+var bulk = Outbox()
+bulk.enqueue(.upsert(.entries, ea))
+bulk.enqueue(contentsOf: [.upsert(.entries, ea), .upsert(.entries, eb)])
+check(bulk.items.map(\.mutation.key) == ["entries/a", "entries/b"], "bulk re-sends skip rows already queued")
+
 let url = FileManager.default.temporaryDirectory.appending(path: "plate-test-\(UUID().uuidString)/outbox.json")
 try! outbox.save(to: url)
 var loaded = Outbox.load(from: url)
@@ -200,6 +289,11 @@ check(back["photo_url"] as? String == "https://x", "unknown fields round-trip")
 let payload = try! JSONDecoder().decode(SyncPayload.self, from: Data(#"{"version":42,"entries":[{"id":"a","day":"2026-11-08","meal":"brunch","name":"x","nutrients":{}}],"health_days":[{"id":"2026-11-08","day":"2026-11-08","weight_kg":72.1,"steps":null}]}"#.utf8))
 check(payload.version == 42 && payload.entries.first?.meal == .snack && payload.foods.isEmpty, "payload with missing tables and an unknown meal")
 check(payload.healthDays.first?.weightKg == 72.1 && payload.healthDays.first?.steps == nil, "health day nulls")
+let huge = try! JSONDecoder().decode(Entry.self, from: Data(#"{"id":"h","day":"2026-11-08","name":"x","updated_at":1e300,"logged_at":-9.3e18,"version":9.2e18,"nutrients":{}}"#.utf8))
+check(huge.updatedAt == 0 && huge.loggedAt == 0 && huge.version == nil, "out-of-range integers read as unknown instead of trapping")
+check(Int(saturating: 1e300) == .max && Int(saturating: -1e300) == .min && Int(saturating: .nan) == 0 && Int(saturating: 2.9) == 2,
+      "saturating conversion")
+check(NutritionMath.percent(1e300, of: 1) == .max, "a huge percent clamps")
 
 // MARK: Days and formatting
 
@@ -213,6 +307,14 @@ check(Days.meal(at: at(10, 29)) == .breakfast && Days.meal(at: at(10, 30)) == .l
       && Days.meal(at: at(20, 59)) == .dinner && Days.meal(at: at(21, 0)) == .snack, "meal from time of day")
 check(Fmt.trim(1.5) == "1.5" && Fmt.trim(2) == "2" && Fmt.servings(1.5) == "1½", "trim and fractions")
 check(Fmt.kcal(nil) == "–", "missing is an en dash")
+check(!Fmt.trim(1e20).isEmpty && !Fmt.servings(1e20).isEmpty && !Fmt.servings(-1e19).isEmpty && Fmt.trim(.infinity) == "–"
+      && Fmt.servings(.nan) == "–", "huge and non-finite amounts format without trapping")
+let realNow = Days.now
+Days.now = { Days.date("2026-11-08").addingTimeInterval(11.99 * 3600) }
+let beforeMidnight = Days.today
+Days.now = { Days.date("2026-11-08").addingTimeInterval(12.01 * 3600) }
+check(beforeMidnight == "2026-11-08" && Days.today == "2026-11-09", "today follows the clock across midnight (not cached)")
+Days.now = realNow
 
 // MARK: Trends math
 

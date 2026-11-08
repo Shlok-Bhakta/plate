@@ -28,6 +28,8 @@ struct AddSheet: View {
     @State private var query: String
     @State private var session = AddSession()
     @State private var scanning = false
+    /// The start action runs once per presentation; onAppear fires again when the scanner cover closes.
+    @State private var started = false
     @FocusState private var searchFocused: Bool
 
     init(request: AddRequest) {
@@ -59,6 +61,8 @@ struct AddSheet: View {
         }
         .onAppear {
             AddSession.current = session
+            guard !started else { return }
+            started = true
             switch request.start {
             case .search:
                 if !UserDefaults.standard.bool(forKey: "PlateNoFocus") {
@@ -73,7 +77,10 @@ struct AddSheet: View {
             case .food(let id): if let f = store.food(id: id) { path = [.food(f)] }
             }
         }
-        .onDisappear { if AddSession.current === session { AddSession.current = nil } }
+        .onDisappear {
+            // The scanner cover hides the sheet without ending it; logs from the scanner still count here.
+            if !scanning, AddSession.current === session { AddSession.current = nil }
+        }
     }
 
     @ViewBuilder func destination(_ route: AddRoute) -> some View {
@@ -492,13 +499,20 @@ struct IndeterminateLine: View {
 
 struct SearchTabView: View {
     @Environment(Router.self) private var router
+    @Environment(\.scenePhase) private var phase
     @State private var query = ""
     @State private var path: [AddRoute] = []
     @State private var meal = Days.meal()
+    /// True once the user picks a meal; until then it follows the time of day.
+    @State private var mealPicked = false
     @State private var scanning = false
     @AppStorage("recentSearches") private var recentRaw = ""
 
     private var recentSearches: [String] { recentRaw.split(separator: "\n").map(String.init) }
+
+    private var mealBinding: Binding<Meal> {
+        Binding(get: { meal }, set: { meal = $0; mealPicked = true })
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -506,7 +520,7 @@ struct SearchTabView: View {
                 if query.isEmpty && !recentSearches.isEmpty {
                     RecentSearches(items: recentSearches, onPick: { query = $0 }, onRemove: remove)
                 }
-                FoodSearchView(meal: $meal, day: router.day, query: $query, path: $path, isSheet: false,
+                FoodSearchView(meal: mealBinding, day: router.day, query: $query, path: $path, isSheet: false,
                                onScan: { scanning = true })
             }
             .background(Palette.background)
@@ -514,7 +528,7 @@ struct SearchTabView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Picker("Meal", selection: $meal) { ForEach(Meal.allCases) { Text($0.title).tag($0) } }
+                        Picker("Meal", selection: mealBinding) { ForEach(Meal.allCases) { Text($0.title).tag($0) } }
                     } label: {
                         HStack(spacing: 4) {
                             Text(meal.title)
@@ -527,12 +541,18 @@ struct SearchTabView: View {
             }
             .navigationDestination(for: AddRoute.self) { route in
                 switch route {
-                case .food(let food): FoodDetailView(food: food, meal: $meal, day: router.day) { path.removeAll() }
+                case .food(let food): FoodDetailView(food: food, meal: mealBinding, day: router.day) { path.removeAll() }
                 case .quickAdd: QuickAddView(meal: meal, day: router.day, initialName: "") { path.removeAll() }
                 case .create(let name, let barcode):
                     CustomFoodForm(initialName: name, barcode: barcode) { saved in path = [.food(saved)] }
                 }
             }
+        }
+        .onAppear { if !mealPicked { meal = Days.meal() } }
+        .onChange(of: phase) { _, now in
+            // A pick is for this visit; coming back later starts from the time of day again.
+            if now == .background { mealPicked = false }
+            if now == .active && !mealPicked { meal = Days.meal() }
         }
         .searchable(text: $query, prompt: "Search foods")
         .onSubmit(of: .search) { remember(query) }

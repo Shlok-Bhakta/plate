@@ -245,7 +245,12 @@ struct CustomFoodForm: View {
         food.portions = portions.compactMap { p in num(p.grams).map { Portion(label: p.label.isEmpty ? "\(Fmt.trim($0)) g" : p.label, grams: $0) } }
         food.nutrients = n
         food.source = original?.source ?? "custom"
-        store.save(food: food)
+        guard store.save(food: food) else {
+            Haptics.warning()
+            Toasts.shared.message("This food was deleted", symbol: "trash.fill")
+            onSaved(food)
+            return
+        }
         Haptics.success()
         Toasts.shared.message("Saved \(food.name)")
         onSaved(store.food(id: food.id) ?? food)

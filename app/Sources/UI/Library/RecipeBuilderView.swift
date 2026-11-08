@@ -160,7 +160,12 @@ struct RecipeBuilderView: View {
 
     private func save() {
         let recipe = draft.build(in: store)
-        store.save(food: recipe)
+        guard store.save(food: recipe) else {
+            Haptics.warning()
+            Toasts.shared.message("This recipe was deleted", symbol: "trash.fill")
+            onDone(nil)
+            return
+        }
         Haptics.success()
         let day = router.day
         Toasts.shared.show(ToastModel(symbol: "checkmark.circle.fill", text: "Recipe saved",
@@ -175,9 +180,7 @@ struct RecipeBuilderView: View {
         store.deleteFood(id: id)
         Haptics.light()
         Toasts.shared.show(ToastModel(symbol: "trash.fill", text: "Deleted \(before.name)", action: ToastAction {
-            var f = before
-            f.deleted = false
-            Store.shared.save(food: f)
+            Store.shared.save(food: before, restoring: true)
             Haptics.soft()
         }))
         onDone(nil)

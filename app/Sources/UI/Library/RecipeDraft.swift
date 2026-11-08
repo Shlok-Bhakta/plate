@@ -60,10 +60,10 @@ final class RecipeDraft {
     }
 
     /// Adds a food, saving a catalog or Open Food Facts result first so the component has a food id.
+    /// nil for the recipe itself or a deleted food.
     @discardableResult
     func add(_ food: Food, unit: AmountUnit = .serving, amount: Double = 1, store: Store) -> Ingredient? {
-        let saved = store.materialize(food)
-        guard let id = saved.id, id != original?.id else { return nil }
+        guard let saved = store.materialize(food), let id = saved.id, id != original?.id else { return nil }
         let ingredient = Ingredient(foodID: id, unit: unit, amount: amount)
         ingredients.append(ingredient)
         return ingredient

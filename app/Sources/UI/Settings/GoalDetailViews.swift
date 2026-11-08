@@ -62,7 +62,7 @@ struct MealSplitView: View {
     @State private var shares: [Meal: Double] = [:]
     @State private var loaded = false
 
-    private var total: Int { Int((Meal.allCases.reduce(0) { $0 + (shares[$1] ?? 0) } * 100).rounded()) }
+    private var total: Int { Int(saturating: (Meal.allCases.reduce(0) { $0 + (shares[$1] ?? 0) } * 100).rounded()) }
     private var original: [Meal: Double] {
         let s = store.goals?.mealSplit ?? [:]
         return Dictionary(uniqueKeysWithValues: Meal.allCases.map { ($0, s[$0.rawValue] ?? 0.25) })
@@ -125,7 +125,7 @@ struct MealSplitView: View {
     }
 
     private func stepper(_ meal: Meal) -> some View {
-        let pct = Int(((shares[meal] ?? 0) * 100).rounded())
+        let pct = Int(saturating: ((shares[meal] ?? 0) * 100).rounded())
         return HStack(spacing: 6) {
             stepButton("minus") { shares[meal] = max(0, Double(pct - 5) / 100) }.disabled(pct <= 0)
             Text("\(pct)%").numberFont(17, .semibold, relativeTo: .body).frame(minWidth: 48)

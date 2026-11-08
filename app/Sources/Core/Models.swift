@@ -370,17 +370,21 @@ struct HealthDay: Codable, Hashable, Identifiable, Sendable {
 /// `GET /v1/sync` response.
 struct SyncPayload: Codable, Sendable {
     var version: Int
+    /// The server's database is behind `since` (restored): this is a full snapshot that replaces the cache.
+    var reset = false
     var foods: [Food] = []
     var entries: [Entry] = []
     var goals: [Goals] = []
     var healthDays: [HealthDay] = []
 
-    init(version: Int, foods: [Food] = [], entries: [Entry] = [], goals: [Goals] = [], healthDays: [HealthDay] = []) {
-        self.version = version; self.foods = foods; self.entries = entries; self.goals = goals; self.healthDays = healthDays
+    init(version: Int, reset: Bool = false, foods: [Food] = [], entries: [Entry] = [], goals: [Goals] = [],
+         healthDays: [HealthDay] = []) {
+        self.version = version; self.reset = reset; self.foods = foods; self.entries = entries; self.goals = goals; self.healthDays = healthDays
     }
     init(from decoder: Decoder) throws {
         let r = try RowReader(decoder)
         version = r.int("version") ?? 0
+        reset = r.bool("reset") ?? false
         foods = r.value("foods") ?? []
         entries = r.value("entries") ?? []
         goals = r.value("goals") ?? []
@@ -388,7 +392,8 @@ struct SyncPayload: Codable, Sendable {
     }
     func encode(to encoder: Encoder) throws {
         var w = RowWriter(encoder)
-        try w.put("version", version); try w.put("foods", foods); try w.put("entries", entries)
+        try w.put("version", version); if reset { try w.put("reset", reset) }
+        try w.put("foods", foods); try w.put("entries", entries)
         try w.put("goals", goals); try w.put("health_days", healthDays)
     }
 }
@@ -404,6 +409,17 @@ struct Mutation: Codable, Hashable, Sendable {
     var key: String {
         if case .object(let o) = row, let id = o["id"]?.string { return "\(table)/\(id)" }
         return "\(table)/?"
+    }
+
+    /// Foods this row points at ("foods/<id>"): an entry's food_id and a recipe's components.
+    var dependencies: Set<String> {
+        guard case .object(let o) = row else { return [] }
+        var out: Set<String> = []
+        if let f = o["food_id"]?.string { out.insert("foods/\(f)") }
+        if case .array(let parts)? = o["components"] {
+            for p in parts { if let f = p.object?["food_id"]?.string { out.insert("foods/\(f)") } }
+        }
+        return out
     }
 
     static func upsert<T: Encodable>(_ table: Table, _ row: T) -> Mutation {

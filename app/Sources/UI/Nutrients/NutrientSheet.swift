@@ -142,7 +142,7 @@ struct NutrientSheet: View {
                     }
                     HStack(spacing: 8) {
                         CapsuleBar(fraction: s.share, height: 4, fill: isLimit ? Palette.limitFill : Palette.fill(key))
-                        Text("\(Int((s.share * 100).rounded()))%")
+                        Text("\(Int(saturating: (s.share * 100).rounded()))%")
                             .numberFont(13, relativeTo: .footnote).foregroundStyle(.secondary)
                             .frame(width: 36, alignment: .trailing)
                     }
@@ -218,7 +218,7 @@ struct NutrientHistoryChart: View {
                 ChartCallout(day: day) {
                     if let p = points.first(where: { $0.day == day }) {
                         CalloutValue(value: nutrientAmount(p.v, unit: info?.unit ?? "g"), unit: info?.displayUnit ?? "")
-                        if let target { Text("\(Int((p.v / target * 100).rounded()))% of \(isLimit ? "limit" : "target")").font(.caption).foregroundStyle(.secondary) }
+                        if let target { Text("\(Int(saturating: (p.v / target * 100).rounded()))% of \(isLimit ? "limit" : "target")").font(.caption).foregroundStyle(.secondary) }
                     } else {
                         Text("No data").font(.subheadline).foregroundStyle(.secondary)
                     }

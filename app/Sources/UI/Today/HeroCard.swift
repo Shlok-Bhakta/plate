@@ -176,7 +176,7 @@ struct MacroCell: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(name), \(Fmt.grams(amount ?? 0)) of \(target.map(Fmt.grams) ?? "no goal") grams"
-                            + (target != nil ? ", \(Int((fraction * 100).rounded())) percent" : ""))
+                            + (target != nil ? ", \(Int(saturating: (fraction * 100).rounded())) percent" : ""))
         .onChange(of: celebration) { _, _ in celebrate() }
     }
 
@@ -285,7 +285,7 @@ private struct DayColumn: View {
         .buttonStyle(.plain)
         .opacity(isFuture ? 0.3 : 1)
         .disabled(isFuture)
-        .accessibilityLabel("\(Days.title(day)), \(Int((progress * 100).rounded())) percent of calories")
+        .accessibilityLabel("\(Days.title(day)), \(Int(saturating: (progress * 100).rounded())) percent of calories")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

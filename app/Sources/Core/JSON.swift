@@ -68,7 +68,8 @@ struct RowReader {
         guard let v = (try? c.decodeIfPresent(Double.self, forKey: AnyKey(k))) ?? nil, v.isFinite else { return nil }
         return v
     }
-    func int(_ k: String) -> Int? { double(k).map { Int($0) } }
+    /// Out-of-range numbers (|x| ≥ 2^63 would trap in `Int(_:)`) read as unknown.
+    func int(_ k: String) -> Int? { double(k).flatMap { abs($0) < 9e18 ? Int($0) : nil } }
     func value<T: Decodable>(_ k: String, as type: T.Type = T.self) -> T? {
         (try? c.decodeIfPresent(T.self, forKey: AnyKey(k))) ?? nil
     }
@@ -102,5 +103,15 @@ struct RowWriter {
     }
     mutating func extras(_ extra: [String: JSONValue], known: Set<String>) throws {
         for (k, v) in extra where !known.contains(k) { try c.encode(v, forKey: AnyKey(k)) }
+    }
+}
+
+extension Int {
+    /// `Int(x)` that can't trap: NaN is 0 and out-of-range values clamp to `Int.min ... Int.max`.
+    init(saturating x: Double) {
+        if x.isNaN { self = 0 }
+        else if x >= 9_223_372_036_854_775_808.0 { self = .max }
+        else if x < -9_223_372_036_854_775_808.0 { self = .min }
+        else { self = Int(x) }
     }
 }

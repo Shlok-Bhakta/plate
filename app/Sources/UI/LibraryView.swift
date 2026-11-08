@@ -31,6 +31,9 @@ struct LibraryView: View {
     @State private var query = ""
     @State private var path: [AddRoute] = []
     @State private var meal = Days.meal()
+    /// True once the user picks a meal (in Food detail); until then it follows the time of day.
+    @State private var mealPicked = false
+    @Environment(\.scenePhase) private var phase
     @State private var recipeRequest: RecipeRequest?
     @State private var favoriteBump = 0
 
@@ -83,7 +86,9 @@ struct LibraryView: View {
             .toolbar { toolbar }
             .navigationDestination(for: AddRoute.self) { route in
                 switch route {
-                case .food(let food): FoodDetailView(food: food, meal: $meal, day: router.day) { path.removeAll() }
+                case .food(let food):
+                    FoodDetailView(food: food, meal: Binding(get: { meal }, set: { meal = $0; mealPicked = true }),
+                                   day: router.day) { path.removeAll() }
                 case .quickAdd: QuickAddView(meal: meal, day: router.day, initialName: "") { path.removeAll() }
                 case .create(let name, let barcode):
                     CustomFoodForm(initialName: name, barcode: barcode) { saved in path = [.food(saved)] }
@@ -101,6 +106,11 @@ struct LibraryView: View {
             }
         }
         .task { applyDebugScreen() }
+        .onAppear { if !mealPicked { meal = Days.meal() } }
+        .onChange(of: phase) { _, now in
+            if now == .background { mealPicked = false }
+            if now == .active && !mealPicked { meal = Days.meal() }
+        }
     }
 
     // MARK: Sections and rows
@@ -211,7 +221,10 @@ struct LibraryView: View {
 
     private func toggleFavorite(_ food: Food) {
         let before = food
-        let after = store.setFavorite(food, !food.favorite)
+        guard let after = store.setFavorite(food, !food.favorite) else {
+            Toasts.shared.message("This food was deleted", symbol: "trash.fill")
+            return
+        }
         favoriteBump += 1
         Toasts.shared.show(ToastModel(symbol: after.favorite ? "star.fill" : "star.slash.fill",
                                       text: after.favorite ? "Added \(food.shortName) to Favorites" : "Removed \(food.shortName) from Favorites",
@@ -229,9 +242,7 @@ struct LibraryView: View {
         Toasts.shared.show(ToastModel(symbol: "trash.fill",
                                       text: usedIn > 0 ? "Deleted \(food.shortName) · in \(usedIn) recipe\(usedIn == 1 ? "" : "s")" : "Deleted \(food.shortName)",
                                       action: ToastAction {
-            var f = before
-            f.deleted = false
-            Store.shared.save(food: f)
+            Store.shared.save(food: before, restoring: true)
             Haptics.soft()
         }))
     }
