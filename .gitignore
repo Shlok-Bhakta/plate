@@ -1,16 +1,21 @@
-# The app's server tokens. Written by `food rotate-token` and the health rotate-token.sh; never commit them.
-app/Secrets.swift
-app/HealthSecrets.swift
-server/target/
-.gala/
-*.ipa
-.DS_Store
-# Plate app: secrets anywhere (food and health tokens), local simulator builds.
+# Secrets: optional built-in server and health tokens for the app. Never commit them.
 Secrets.swift
 HealthSecrets.swift
-app/build/
-# Plate app: local build settings (bundle id, team, secrets location) and the generated Xcode project.
+app/Secrets.swift
+app/HealthSecrets.swift
+
+# App: local build settings (bundle id, team, secrets location) and generated or built output.
 app/local.env
 app/Local.xcconfig
 app/Plate.xcodeproj/
 app/DerivedData/
+app/build/
+*.ipa
+
+# Server build output.
+server/target/
+
+# Optional maintainer build tool (Gala) state.
+.gala/
+
+.DS_Store
