@@ -1,4 +1,4 @@
-//! The fixed nutrient keys shared by the server, CLI, app and skill, with units, groups, FDA daily
+//! The fixed nutrient keys shared by the server, CLI, app and agents, with units, groups, FDA daily
 //! values and adult RDAs. A nutrient map is a JSON object `{key: number}`; a missing key is unknown.
 
 use serde_json::{json, Map, Value};

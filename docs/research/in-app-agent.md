@@ -23,7 +23,7 @@ no chat client to keep up to date.
 | | A. Server endpoint | B. On-device API | C. Embed a coding-agent client | D. Share to an agent app | E. Apple Foundation Models |
 |---|---|---|---|---|---|
 | Maintenance | Low: one model-ID string, about 600 lines of Rust | Medium: agent logic in Swift and help text duplicated | High: follows a fast-moving client protocol and CLI | None in Plate; the agent app owns it | Medium: a second, weaker logging path |
-| Cost per photo | 8-10 cents (Opus 5.5) | Same | Same tokens plus Claude Code's large harness prompt | Same as today | Free |
+| Cost per photo | 8-10 cents (Opus 5.5) | Same | Same tokens plus the client's large harness prompt | Same as today | Free |
 | Latency | 10-25 s | Similar, plus a phone-to-server trip per tool call | Slower (harness overhead) | Switching apps plus the agent's run | 1-3 s, text only |
 | Reliability | Good: bounded loop, retries | Each tool call crosses the tailnet from the phone | Breaks when upstream changes | Good | Good offline |
 | Key security | Key in a systemd credential on the server | Org API key on the phone | Server-side, but the agent has bash | N/A | N/A |

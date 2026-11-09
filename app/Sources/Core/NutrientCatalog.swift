@@ -1,4 +1,4 @@
-// The fixed nutrient keys shared by the server, CLI, app and skill (SPEC "Nutrients"), embedded so the
+// The fixed nutrient keys shared by the server, CLI, app and agents (SPEC "Nutrients"), embedded so the
 // app works offline. Mirrors server/src/nutrients.rs and GET /v1/meta exactly.
 import Foundation
 
