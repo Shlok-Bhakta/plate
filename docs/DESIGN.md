@@ -675,7 +675,7 @@ A solid circle (radius 340) in cream `#FFF4EA` on a tangerine gradient, with a s
 - **Glass on content**: frosted cards, glass chips, or glass charts. It kills legibility and fights the real navigation glass.
 - **Fake tabs and hijacked search**: the "+" is never a tab, and the search tab only ever searches.
 - **Confirmation dialogs for logging or deleting.** Undo replaces them.
-- **Gamified streak guilt**: no broken-streak alerts, no notifications nagging about logging, no flames on Today.
+- **Gamified streak guilt**: no broken-streak alerts and no flames on Today. The only notifications are opt-out meal reminders, which fire only when that meal is still empty, with short, warm copy and never a calorie warning.
 - **Spinners and blocking loaders.** The cache renders instantly, and the network only refines it.
 - **Custom tab bars, custom sheets, or custom search fields** that imitate the system. They lose glass, accessibility and future OS updates.
 
