@@ -42,8 +42,13 @@ plate_assets() {
   app="$(cd "$2" && pwd)"
   dir="$(cd "$(dirname "$3")" && pwd)"; partial="$dir/$(basename "$3")"
   local catalog="$PWD/Assets.xcassets"
-  local icon=()
+  local icon=() set
   if [ -d Assets.xcassets/AppIcon.appiconset ]; then icon=(--app-icon AppIcon); else echo "note: no AppIcon.appiconset yet, building without an icon"; fi
+  # Alternate icons (Settings → App Icon): each AppIcon-<ID>.appiconset goes into Assets.car, and actool
+  # lists them under CFBundleIcons → CFBundleAlternateIcons in the partial Info.plist merged below.
+  for set in Assets.xcassets/AppIcon-*.appiconset; do
+    [ -d "$set" ] && icon+=(--alternate-app-icon "$(basename "$set" .appiconset)")
+  done
   xcrun actool "$catalog" --compile "$app" --platform "$platform" --minimum-deployment-target "$PLATE_MIN_OS" \
     "${icon[@]}" --accent-color AccentColor --target-device iphone \
     --output-partial-info-plist "$partial" --errors --warnings --output-format human-readable-text

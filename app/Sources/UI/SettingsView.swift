@@ -1,5 +1,5 @@
 // DESIGN 4.10 Settings, pushed from the gear in Today: the server and sync status card, Apple Health
-// (Settings/HealthSection.swift), Goals (mode,
+// (Settings/HealthSection.swift), App Icon (Settings/AppIconSection.swift), Goals (mode,
 // plan, kcal and macro targets with auto/override badges and inline editors, water, micronutrients,
 // meal split, limits), "How your goal is set" from `goals.basis`, and About. Goal writes go through
 // Store.updateGoals; the server recomputes targets and the app shows "Recalculating…" until they sync.
@@ -19,6 +19,7 @@ struct SettingsView: View {
             Form {
                 ServerSection()
                 HealthSection(showActivity: $showHealthActivity).id("health")
+                AppIconSection().id("appicon")
                 UnitsSection().id("units")
                 if let g = store.goals {
                     goalsSection(g)
@@ -37,15 +38,15 @@ struct SettingsView: View {
             .navigationDestination(isPresented: $showHealthActivity) { HealthActivityView() }
             .onChange(of: store.goals?.version) { _, v in GoalsRecalc.shared.observe(v) }
             .task {
-                // Debug: -PlateScreen goals | basis | units | about | health | micros | mealsplit | limits | healthlog
+                // Debug: -PlateScreen goals | basis | appicon | units | about | health | micros | mealsplit | limits | healthlog
                 switch UserDefaults.standard.string(forKey: "PlateScreen") {
                 case "micros": showMicros = true
                 case "mealsplit": showSplit = true
                 case "limits": showLimits = true
                 case "healthlog": showHealthActivity = true
-                case let target? where ["goals", "basis", "units", "about", "health"].contains(target):
+                case let target? where ["goals", "basis", "appicon", "units", "about", "health"].contains(target):
                     try? await Task.sleep(for: .milliseconds(500))
-                    proxy.scrollTo(target, anchor: target == "health" || target == "units" ? .center : .top)
+                    proxy.scrollTo(target, anchor: ["health", "units", "appicon"].contains(target) ? .center : .top)
                 default: break
                 }
                 if let key = UserDefaults.standard.string(forKey: "PlateGoalEdit") { expanded = key }
@@ -440,7 +441,7 @@ private struct AboutSection: View {
     var body: some View {
         Section {
             HStack(spacing: 14) {
-                PlateIcon(size: 60)
+                AppIconImage(icon: AppIconStore.shared.current, size: 60)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Plate").font(.title3.weight(.semibold))
                     Text(version).font(.subheadline).foregroundStyle(.secondary).monospacedDigit()

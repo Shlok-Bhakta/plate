@@ -26,8 +26,9 @@
 //   Library (wave 2): -PlateScreen recipes | foods | recipe (edit a recipe) | newrecipe | picker
 //                     (ingredient picker) | ingredient (amount editor) | recipedetail;
 //                     -PlateSegment favorites|foods|recipes; -PlateLibraryQuery <text>
-//   Settings (wave 2): -PlateScreen goals | basis | units | about | health (scroll) | micros | mealsplit | limits |
-//                     healthlog (Apple Health activity);
+//   Settings (wave 2): -PlateScreen goals | basis | appicon | units | about | health (scroll) | micros | mealsplit |
+//                     limits | healthlog (Apple Health activity);
+//                     -PlateSetIcon E1|D1|D2|D3|D4|E2|E3|E4 switches the home-screen icon a second after launch;
 //                     -PlateGoalEdit <key> opens a goal's inline editor;
 //                     -PlateHealth syncing|retry|none shows another Apple Health state in demo mode
 import SwiftUI
@@ -129,6 +130,13 @@ enum DebugLaunch {
         default: break
         }
         if defaults.string(forKey: "PlateState") == "loading" { store.debugHideData() }
+        if let id = defaults.string(forKey: "PlateSetIcon"), let icon = AppIcon.all.first(where: { $0.id == id }) {
+            Task {
+                // iOS only changes the icon while the app is active and on screen.
+                try? await Task.sleep(for: .seconds(1))
+                AppIconStore.shared.select(icon)
+            }
+        }
         if defaults.bool(forKey: "PlateToast"), let e = store.summary(for: Days.today).entries(.breakfast).last {
             Task {
                 try? await Task.sleep(for: .milliseconds(900))
@@ -146,7 +154,7 @@ enum DebugLaunch {
         case "scanner": router.openAdd(start: .scanner)
         case "entry":
             if let e = store.summary(for: router.day).entries(.breakfast).first { router.editing = EntryRef(id: e.id) }
-        case "settings", "goals", "basis", "units", "about", "health", "healthlog", "micros", "mealsplit", "limits":
+        case "settings", "goals", "basis", "appicon", "units", "about", "health", "healthlog", "micros", "mealsplit", "limits":
             router.todayPath = [.settings]
         case "nutrients": router.todayPath = [.nutrients(day: router.day)]
         case "trends": router.tab = .trends

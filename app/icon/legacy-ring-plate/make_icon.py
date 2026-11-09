@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Plate app icon generator ("Ring Plate", DESIGN.md section 7, Concept A).
+"""Plate's retired app icon generator ("Ring Plate", the old DESIGN.md section 7, Concept A).
 
-Writes the SVG masters and Icon Composer layer SVGs into app/icon/, renders the
-1024 px PNGs into app/Assets.xcassets/AppIcon.appiconset/, writes the README
-icon to assets/icon.svg and a QA contact sheet to docs/screens/icon-sheet.png.
+Retired: the app icon is now the E1 tomato linocut (app/icon/make_icons.py). This script is kept for
+reference and writes only inside this folder: the SVG masters and Icon Composer layers here, and the
+PNGs, README icon and contact sheet into out/.
 
 Requires rsvg-convert (brew install librsvg) and Pillow.
-Run: python3 -I app/icon/make_icon.py
+Run: python3 -I app/icon/legacy-ring-plate/make_icon.py
 """
 import json
 import os
@@ -16,11 +16,11 @@ import tempfile
 from PIL import Image, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
-ICONSET = os.path.join(ROOT, "app", "Assets.xcassets", "AppIcon.appiconset")
-CATALOG = os.path.join(ROOT, "app", "Assets.xcassets")
+OUT = os.path.join(HERE, "out")
+ICONSET = os.path.join(OUT, "Assets.xcassets", "AppIcon.appiconset")
+CATALOG = os.path.join(OUT, "Assets.xcassets")
 LAYERS = os.path.join(HERE, "layers")
-SHEET = os.path.join(ROOT, "docs", "screens", "icon-sheet.png")
+SHEET = os.path.join(OUT, "icon-sheet.png")
 
 S = 1024
 C = 512  # canvas center
@@ -203,7 +203,7 @@ def main():
         write(os.path.join(LAYERS, fn), text)
 
     # README icon: light icon with rounded corners (rx = 22.5%)
-    write(os.path.join(ROOT, "assets", "icon.svg"),
+    write(os.path.join(OUT, "icon.svg"),
           icon_svg(LIGHT, size=64, rx=round(S * 0.225)).replace('width="64" height="64" ', ""))
 
     os.makedirs(ICONSET, exist_ok=True)

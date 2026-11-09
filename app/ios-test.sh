@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 1. Info.plist lint and bundle identity, including the Health keys. 2. The health sync's persisted state
+# 1. Info.plist lint and bundle identity, including the Health keys; the alternate icon sets match
+# Settings → App Icon. 2. The health sync's persisted state
 # (UserDefaults keys, anchors, cache files) is unchanged from the Personal Health app. 3. The app typechecks
 # for a device. 4. Logic tests for Sources/Core on the Mac: serving scaling, nutrient sums, LWW merge,
 # outbox persistence. 5. Health payload and date-format tests on the Mac. 6. In a fresh simulator, HealthKit
@@ -39,6 +40,18 @@ assert "UIUserInterfaceStyle" not in info, "light and dark must both be allowed"
 print("Info.plist ok")
 PY
 python3 Tests/health_state_test.py
+# Settings → App Icon lists exactly the alternate icon sets in the catalog, each with a preview image.
+python3 - <<'PY'
+import os, re
+ids = re.findall(r'AppIcon\(id: "(\w+)"', open("Sources/UI/Settings/AppIconSection.swift").read())
+assert ids[0] == "E1" and len(ids) == len(set(ids)) == 8, ids
+for i in ids:
+    assert os.path.isdir(f"Assets.xcassets/IconPreview-{i}.imageset"), f"no preview for {i}"
+sets = sorted(d[len("AppIcon-"):-len(".appiconset")] for d in os.listdir("Assets.xcassets")
+              if d.startswith("AppIcon-") and d.endswith(".appiconset"))
+assert sets == sorted(ids[1:]), sets
+print("app icons ok")
+PY
 
 # Tests never need the real tokens; the typecheck uses them when they're here, so they're known to compile.
 secrets="$(plate_secrets)" || { secrets="$work/Secrets.swift"; plate_placeholder_secrets "$secrets"; }

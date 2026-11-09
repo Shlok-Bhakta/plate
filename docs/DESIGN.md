@@ -564,7 +564,8 @@ Pushed from the gear in Today. It's a `Form`.
 - **Tapping a goal row** opens an inline editor (stepper plus a typed field). Saving writes `goals.overrides[key]`. The app never computes goals itself; it shows "Recalculating…" until sync returns the new targets.
 - Plan and Mode write to `goals`, and the server recomputes the targets.
 - **Basis card**: its equation lines use 15 pt rounded, monospaced digits, aligned in a grid. Show only what `basis` contains. If `basis.note` exists, show it in a footnote.
-- **About**: version, "Built for Shlok", and the token status ("Token set" / "Missing").
+- **App Icon** (after Apple Health): a 4-column grid of the eight icons as rounded-square thumbnails; the current one gets an accent ring and a checkmark. A tap switches the icon at once with a light haptic, and a toast explains if iOS refuses.
+- **About**: the current app icon, version, "Built for Shlok", and the token status ("Token set" / "Missing").
 
 ### 4.11 Sync and offline status (global)
 
@@ -626,6 +627,8 @@ There's no confetti, no sound and no modal. It happens once per day (store the d
 ---
 
 ## 7. App icon
+
+**Shipped icon (Nov 2026):** the primary is the E1 "tomato linocut", a flat, hand-cut tomato on cream with an offset mustard print, plus a cocoa dark variant and a grayscale tinted one (masters in `app/icon/concepts/E1-tomato-linocut/`, generated into the catalog by `app/icon/make_icons.py`). Settings → App Icon offers seven alternates: Place Setting (D1), Plate P (D2), Steam Bowl (D3), Simple Tomato (D4), Market Bowl (E2), Paper Plate (E3) and Steamy Bowl (E4). The Ring Plate spec below is retired; its masters are in `app/icon/legacy-ring-plate/`.
 
 The canvas is 1024 × 1024 px, delivered as an Icon Composer `.icon` file. Layers are square and unmasked, exported as SVG at full canvas size, with no baked-in highlights, shadows or blurs (the system adds them). Each concept below gives coordinates on that canvas, with the origin at the top-left and the center at (512, 512).
 
