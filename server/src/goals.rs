@@ -1,17 +1,21 @@
-//! Adaptive goals. In auto mode the basis comes from Health (latest weight and height, age from
-//! date of birth, 14-day active energy), BMR from Mifflin-St Jeor, and the plan adjusts TDEE.
-//! Overrides always win. Personal numbers are never invented: without data the basis says why.
+//! Adaptive goals. In auto mode the basis comes from the profile (set by hand with `food goals
+//! profile`, or by a health import or refresh) and the health days: latest weight, height, age,
+//! sex and 14-day active energy. BMR is Mifflin-St Jeor, and the plan adjusts TDEE. Overrides
+//! always win. Personal numbers are never invented: without data the basis says why.
 
 use crate::{db, nutrients, store, time};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 
 pub const DEFAULT_KCAL: f64 = 2200.0;
+/// Without active energy, TDEE is BMR times this (or the profile's activity_factor).
+pub const ACTIVITY_FACTOR: f64 = 1.35;
+const NO_PROFILE: &str = "no profile or health data yet: default 2,200 kcal (set weight, height, age and sex with `food goals profile`, or import health data)";
 
 pub fn default_row() -> Value {
     let mut row = json!({
         "id": "current", "mode": "auto", "plan": "maintain", "targets": {}, "overrides": {},
-        "limits": nutrients::DEFAULT_LIMITS, "basis": {"note": "no Health data yet: default 2,200 kcal", "computed_at": 0},
+        "limits": nutrients::DEFAULT_LIMITS, "basis": {"note": NO_PROFILE, "computed_at": 0},
         "meal_split": {"breakfast": 0.25, "lunch": 0.35, "dinner": 0.3, "snack": 0.1},
         "water_ml": 3000, "updated_at": 0, "deleted": false
     });
@@ -111,27 +115,42 @@ pub fn apply_targets(goals: &mut Value) {
     goals["targets"] = Value::Object(targets);
 }
 
-/// The health profile the CLI pushes: dob, sex, height_cm, weight_kg, weight_day, active_through.
+/// The basis from the stored profile (dob or age, sex, height_cm, weight_kg and weight_day,
+/// activity_factor, active_through) and recent health days, which may carry newer weighings.
 pub fn basis_from(profile: &Value, days: &[Value], today: &str, previous: &Value) -> Value {
-    let weight = profile["weight_kg"].as_f64().filter(|w| *w > 20.0);
+    // The newest weighing: the profile's, or a health day's if that's later.
+    let mut weight = profile["weight_kg"].as_f64().filter(|w| *w > 20.0).map(|w| (w, profile["weight_day"].as_str().unwrap_or("").to_string()));
+    for d in days {
+        if let (Some(kg), Some(day)) = (d["weight_kg"].as_f64().filter(|w| *w > 20.0), d["day"].as_str()) {
+            // A health day wins a tie with the profile: it's measured, not typed in.
+            if weight.as_ref().is_none_or(|(_, on)| day >= on.as_str()) {
+                weight = Some((kg, day.to_string()));
+            }
+        }
+    }
     let height = profile["height_cm"].as_f64().filter(|h| *h > 100.0);
     let sex = profile["sex"].as_str().filter(|s| matches!(*s, "male" | "female"));
-    let age = profile["dob"].as_str().and_then(|dob| time::age(dob, today)).filter(|a| (14..=110).contains(a));
+    let age = profile["dob"].as_str().and_then(|dob| time::age(dob, today)).or_else(|| {
+        // An age given by hand counts up from the day it was given.
+        let given = profile["age"].as_f64()? as i64;
+        let since = profile["age_on"].as_str().and_then(|on| time::age(on, today)).unwrap_or(0);
+        Some(given + since.max(0))
+    }).filter(|a| (14..=110).contains(a));
     let mut missing = Vec::new();
     if weight.is_none() { missing.push("weight"); }
     if height.is_none() { missing.push("height"); }
-    if age.is_none() { missing.push("date of birth"); }
+    if age.is_none() { missing.push("age (or date of birth)"); }
     if sex.is_none() { missing.push("sex"); }
     if !missing.is_empty() {
-        let note = format!("missing {} in Health", missing.join(", "));
+        let note = format!("missing {}: set it with `food goals profile` or import health data", missing.join(", "));
         if previous["tdee"].is_number() {
             let mut kept = previous.clone();
             kept["note"] = json!(format!("{note}; kept the last basis"));
             return kept;
         }
-        return json!({"note": format!("{note}: default 2,200 kcal"), "computed_at": time::now_ms()});
+        return json!({"note": format!("{note}; default 2,200 kcal"), "computed_at": time::now_ms()});
     }
-    let (w, h, a) = (weight.unwrap(), height.unwrap(), age.unwrap());
+    let ((w, weight_day), h, a) = (weight.unwrap(), height.unwrap(), age.unwrap());
     let bmr = 10.0 * w + 6.25 * h - 5.0 * a as f64 + if sex == Some("male") { 5.0 } else { -161.0 };
     // The 14 days ending at the last fully synced day; today and the latest day are usually partial.
     let through = profile["active_through"].as_str().map(str::to_string).or_else(|| time::add_days(today, -1)).unwrap_or_default();
@@ -141,8 +160,9 @@ pub fn basis_from(profile: &Value, days: &[Value], today: &str, previous: &Value
         .filter(|d| d["day"].as_str().is_some_and(|day| day >= from.as_str() && day <= through.as_str()))
         .filter_map(|d| d["active_kcal"].as_f64())
         .collect();
+    let weight_day = if weight_day.is_empty() { Value::Null } else { json!(weight_day) };
     let mut basis = json!({
-        "weight_kg": nutrients::round(w), "weight_day": profile["weight_day"], "height_cm": (h * 10.0).round() / 10.0,
+        "weight_kg": nutrients::round(w), "weight_day": weight_day, "height_cm": (h * 10.0).round() / 10.0,
         "age": a, "sex": sex, "bmr": bmr.round(), "computed_at": time::now_ms(),
     });
     if active.len() >= 5 {
@@ -152,8 +172,15 @@ pub fn basis_from(profile: &Value, days: &[Value], today: &str, previous: &Value
         basis["tdee"] = json!((bmr + avg).round());
         basis["note"] = json!(format!("BMR (Mifflin-St Jeor) + average active energy over {} days, {from} to {through}", active.len()));
     } else {
-        basis["tdee"] = json!((bmr * 1.35).round());
-        basis["note"] = json!(format!("only {} days of active energy from {from} to {through}: TDEE = BMR x 1.35", active.len()));
+        let factor = profile["activity_factor"].as_f64().filter(|f| (1.0..=2.5).contains(f));
+        let f = factor.unwrap_or(ACTIVITY_FACTOR);
+        basis["tdee"] = json!((bmr * f).round());
+        basis["activity_factor"] = json!(f);
+        basis["note"] = json!(match (active.len(), factor) {
+            (0, Some(_)) => format!("no active energy data: TDEE = BMR x {f} (the profile's activity factor)"),
+            (0, None) => format!("no active energy data: TDEE = BMR x {f} (change it with `food goals profile activity=...`)"),
+            (n, _) => format!("only {n} days of active energy from {from} to {through}: TDEE = BMR x {f}"),
+        });
     }
     basis
 }

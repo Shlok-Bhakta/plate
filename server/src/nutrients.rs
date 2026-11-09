@@ -77,7 +77,7 @@ pub fn meta() -> Value {
                         "limit": DEFAULT_LIMITS.contains(&n.key)}))
         .collect();
     json!({"nutrients": list, "meals": ["breakfast", "lunch", "dinner", "snack"],
-           "groups": ["macro", "fat", "mineral", "vitamin", "other"], "timezone": "America/Chicago"})
+           "groups": ["macro", "fat", "mineral", "vitamin", "other"], "timezone": crate::time::zone_name()})
 }
 
 /// Rounds to 3 decimals, enough for micrograms of B12 and whole kcal alike.

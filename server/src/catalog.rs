@@ -29,7 +29,7 @@ pub fn import(db: &Connection, items: &[Value]) -> Result<usize, String> {
 /// Rebuilds the search index after an import and records what was seeded.
 pub fn finish(db: &Connection, sources: &Value) -> Result<Value, String> {
     db.execute("INSERT INTO catalog_fts (catalog_fts) VALUES ('rebuild')", []).map_err(|e| e.to_string())?;
-    let counts = db::run_query(db, "SELECT dataset, count(*) AS foods FROM catalog GROUP BY 1 ORDER BY 1")?;
+    let (counts, _) = db::run_query(db, "SELECT dataset, count(*) AS foods FROM catalog GROUP BY 1 ORDER BY 1")?;
     let summary = json!({"sources": sources, "counts": counts, "at": crate::time::now_utc()});
     db::meta_set(db, "usda_seed", &summary.to_string())?;
     Ok(summary)

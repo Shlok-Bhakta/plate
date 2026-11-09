@@ -1,11 +1,12 @@
-//! Open Food Facts: barcode lookups (cached, misses for a day) and a quick text search.
+//! Open Food Facts: barcode lookups (cached, misses for a day) and a quick text search. The data
+//! is Open Food Facts' (openfoodfacts.org), under the Open Database License (ODbL). Requests carry
+//! a User-Agent naming Plate and, if set, the `off_contact` setting.
 
 use crate::{catalog, nutrients, store};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
-const AGENT: &str = "Plate/1.0 (shlokbhakta1@gmail.com)";
 const FIELDS: &str = "code,product_name,product_name_en,generic_name,brands,serving_size,serving_quantity,nutriments";
 const DAY_MS: i64 = 86_400_000;
 
@@ -84,7 +85,7 @@ pub fn to_food(product: &Value, code: &str) -> Option<Value> {
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(timeout).user_agent(AGENT).build()
+    ureq::AgentBuilder::new().timeout(timeout).user_agent(&crate::config::get().user_agent()).build()
 }
 
 /// Fetches a product. Ok(None) is a real miss; Err is a network problem (not cached).

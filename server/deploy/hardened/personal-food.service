@@ -1,14 +1,15 @@
+# A template: deploy/hardened/install.sh fills in the @...@ values.
 [Unit]
-Description=Plate: Shlok's food log, synced with the iPhone app, encrypted on the SSD
+Description=Plate: the food log, synced with the iPhone app, encrypted at rest
 After=network-online.target
 Wants=network-online.target
-RequiresMountsFor=/mnt/ssd
+RequiresMountsFor=@DATA@
 
 [Service]
-User=health
-Group=health
+User=@SERVICE_USER@
+Group=@SERVICE_USER@
 ExecStart=/usr/local/bin/food serve
-Environment=FOOD_DB=/mnt/ssd/personal-health/food/food.db
+Environment=FOOD_DB=@DATA@/food.db
 Environment=FOOD_SOCKET=/run/personal-food/food.sock
 Environment=FOOD_LISTEN=127.0.0.1:18792
 Environment=FOOD_READER_UID=@READER_UID@
@@ -21,9 +22,9 @@ UMask=0077
 # A backstop: the service idles at a few MB, so a runaway gets killed and restarted, not the host.
 MemoryMax=1G
 
-# Same hardening as personal-health.service. Network out stays open for Open Food Facts.
+# Network out stays open for Open Food Facts; everything else is locked down.
 ProtectSystem=strict
-ReadWritePaths=/mnt/ssd/personal-health/food
+ReadWritePaths=@DATA@
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

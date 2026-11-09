@@ -1,4 +1,6 @@
-//! The app's HTTP API on 127.0.0.1:18792, exposed to the tailnet by `tailscale serve`. A small
+//! The app's HTTP API, on 127.0.0.1:18792 by default (the `listen` setting). It speaks plain HTTP,
+//! so reach it from a phone through something that adds TLS: `tailscale serve`, or a reverse
+//! proxy such as Caddy. A small
 //! HTTP/1.1 server of its own, so it controls the sockets: one thread per connection (a long-poll
 //! doesn't hold up anything else) up to a limit, past which a connection is answered 503; every
 //! read and write times out; the request line, headers and body must arrive by a deadline; and a
@@ -15,6 +17,8 @@ use std::time::{Duration, Instant};
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const MAX_HEAD: u64 = 64 * 1024;
+/// Days one POST /v1/health_days may carry.
+const MAX_HEALTH_DAYS: usize = 1000;
 /// Writing a reply; reads are bounded by the request deadline instead.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// From accepting a connection to having its whole request, body included.
@@ -60,9 +64,14 @@ struct Limits {
 }
 
 pub fn serve(state: Arc<State>) -> Result<(), String> {
-    let listen = std::env::var("FOOD_LISTEN").unwrap_or_else(|_| "127.0.0.1:18792".to_string());
+    let listen = crate::config::get().listen.clone();
     let listener = TcpListener::bind(&listen).map_err(|e| format!("can't listen on {listen}: {e}"))?;
+    let local = listener.local_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
     eprintln!("listening on {listen}");
+    if !local {
+        eprintln!("warning: {listen} is reachable from other machines over plain HTTP; the token and your data travel \
+                   unencrypted. Prefer 127.0.0.1 behind Tailscale or a TLS reverse proxy.");
+    }
     run(&state, &listener, Limits { connections: &CONNECTIONS, refusals: &REFUSALS, deadline: REQUEST_DEADLINE });
     Ok(())
 }
@@ -380,6 +389,16 @@ fn handle(state: &State, request: &mut Request, path: &str, query: &str) -> Repl
             let with_off = param(query, "off").as_deref() != Some("0");
             service::search(state, &q, limit, with_off).map_err(server_error)
         }
+        ("POST", "/v1/health_days") => {
+            let body = read_json(request)?;
+            if !body["days"].is_array() && !body["profile"].is_object() {
+                return Err(bad("send {\"days\": [{\"day\": \"YYYY-MM-DD\", ...}], \"profile\": {...}}"));
+            }
+            if body["days"].as_array().is_some_and(|d| d.len() > MAX_HEALTH_DAYS) {
+                return Err(bad(format!("at most {MAX_HEALTH_DAYS} days per request")));
+            }
+            service::health(state, &body).map_err(bad)
+        }
         ("GET", "/v1/suggest") => {
             let (meal, day) = (param(query, "meal"), param(query, "day"));
             service::suggest(&state.lock(), meal.as_deref(), day.as_deref()).map_err(server_error)
@@ -527,6 +546,16 @@ mod tests {
         let chunked = format!("POST /v1/mutations HTTP/1.1\r\n{auth}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
         assert_eq!(http(addr, &chunked), 200);
         assert!(store::live(&state.lock(), "entries", "e").unwrap().is_some());
+
+        // Health days pushed by the app, with the same token.
+        let today = crate::time::today();
+        let push = format!(r#"{{"days": [{{"day": "{today}", "weight_kg": 70.5, "steps": 8000}}], "profile": {{"sex": "female"}}}}"#);
+        let post = |path: &str, body: &str, auth: &str| format!("POST {path} HTTP/1.1\r\n{auth}Content-Length: {}\r\n\r\n{body}", body.len());
+        assert_eq!(http(addr, &post("/v1/health_days", &push, "")), 401);
+        assert_eq!(http(addr, &post("/v1/health_days", &push, &auth)), 200);
+        assert_eq!(http(addr, &post("/v1/health_days", "[1]", &auth)), 400);
+        let row = store::live(&state.lock(), "health_days", &today).unwrap().unwrap();
+        assert_eq!((row["weight_kg"].as_f64(), row["steps"].as_f64()), (Some(70.5), Some(8000.0)));
 
         // A body that stops arriving is a 408 at the deadline, and a body over the limit a 413.
         let started = Instant::now();

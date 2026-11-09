@@ -1,13 +1,13 @@
-//! The `food` command line, for agents on crabcake. Readable text by default, JSON with --json.
-//! Its documentation is its help (help.rs).
+//! The `food` command line, for people, scripts and agents. Readable text by default, JSON with
+//! --json. Its documentation is its help (help.rs).
 
 use crate::socket::call;
-use crate::{healthpull, help, nutrients, time, usda};
+use crate::{config, healthimport, healthpull, help, nutrients, time, usda};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::Read;
 
-const SWITCHES: &[&str] = &["json", "json-out", "favorites", "off", "no-off", "help"];
+const SWITCHES: &[&str] = &["json", "json-out", "favorites", "off", "no-off", "help", "force"];
 
 /// A short usage error that points at the command's help.
 fn usage(command: &str, message: impl std::fmt::Display) -> String {
@@ -25,7 +25,10 @@ fn allowed_flags(command: &str) -> Option<(&'static [&'static str], bool)> {
         "suggest" => (&["meal"], false),
         "food" => (&["favorites", "off"], false),
         "report" => (&["days"], false),
-        "rm" | "barcode" | "recipe" | "goals" | "health-refresh" | "query" | "rotate-token" | "seed-usda" => (&[], false),
+        "health" => (&["format", "birth-date", "sex", "height-cm"], false),
+        "init" => (&["data-dir", "listen", "timezone", "encryption", "force"], false),
+        "rm" | "barcode" | "recipe" | "goals" | "health-refresh" | "query" | "rotate-token" | "token" | "seed-usda" | "config"
+        | "export" | "import" => (&[], false),
         _ => return None,
     })
 }
@@ -130,20 +133,18 @@ pub fn run(raw: &[String]) -> Result<(), String> {
     let json_out = args.has("json");
     match command.as_str() {
         "today" => {
-            let day = time::resolve_day(args.get("date").unwrap_or("today"))?;
-            let reply = call(json!({"cmd": "today", "date": day}))?;
+            // Days are resolved by the service, in its time zone.
+            let reply = call(json!({"cmd": "today", "date": args.get("date").unwrap_or("today")}))?;
             if json_out { print_json(&reply) } else { print!("{}", format_day(&reply)) }
         }
         "log" => log(&args)?,
         "entries" => {
             let (from, to) = match (args.get("from"), args.get("to"), args.get("date")) {
-                (Some(f), t, _) => (time::resolve_day(f)?, time::resolve_day(t.unwrap_or("today"))?),
-                (None, _, d) => {
-                    let d = time::resolve_day(d.unwrap_or("today"))?;
-                    (d.clone(), d)
-                }
+                (Some(f), t, _) => (f, t.unwrap_or("today")),
+                (None, _, d) => (d.unwrap_or("today"), d.unwrap_or("today")),
             };
             let reply = call(json!({"cmd": "entries", "from": from, "to": to}))?;
+            let (from, to) = (reply["from"].as_str().unwrap_or(from), reply["to"].as_str().unwrap_or(to));
             if json_out {
                 print_json(&reply);
             } else {
@@ -233,6 +234,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
             let reply = healthpull::refresh()?;
             if json_out { print_json(&reply) } else { println!("{}", healthpull::summary(&reply)) }
         }
+        "health" => health_command(&args, json_out)?,
         "query" => {
             let sql = args.positional.join(" ");
             if sql.trim().is_empty() { return Err(args.usage("food query needs a SELECT")); }
@@ -242,14 +244,249 @@ pub fn run(raw: &[String]) -> Result<(), String> {
                 eprintln!("truncated: only the first {} rows (or 16 MB) came back; add a LIMIT or aggregate", reply["rows"].as_array().map_or(0, Vec::len));
             }
         }
-        "rotate-token" => {
-            let grace = args.pos(0).map(|h| h.parse::<i64>().map_err(|_| args.usage("grace-hours must be a whole number"))).transpose()?.unwrap_or(48);
+        "rotate-token" | "token" => {
+            // `food token new [grace-hours]`, or the older `food rotate-token [grace-hours]`.
+            let rest = if command == "token" {
+                match args.pos(0) {
+                    Some("new" | "rotate") => &args.positional[1..],
+                    _ => return Err(args.usage("use food token new [grace-hours]")),
+                }
+            } else {
+                &args.positional[..]
+            };
+            let grace = rest.first().map(|h| h.parse::<i64>().map_err(|_| args.usage("grace-hours must be a whole number"))).transpose()?.unwrap_or(48);
             let reply = call(json!({"cmd": "rotate-token", "grace_hours": grace}))?;
             eprintln!("old tokens stop working at {} UTC", reply["old_tokens_expire"].as_str().unwrap_or("?"));
             println!("{}", reply["token"].as_str().unwrap_or(""));
         }
         "seed-usda" => usda::seed()?,
+        "init" => {
+            let options = config::InitOptions {
+                data_dir: args.get("data-dir").map(str::to_string),
+                listen: args.get("listen").map(str::to_string),
+                timezone: args.get("timezone").map(str::to_string),
+                encryption: args.get("encryption").map(str::to_string),
+                force: args.has("force"),
+            };
+            print!("{}", config::init(&options, &|name| std::env::var(name).ok())?);
+        }
+        "config" => config_command(json_out)?,
+        "export" => {
+            let mut reply = call(json!({"cmd": "export"}))?;
+            if let Some(o) = reply.as_object_mut() { o.remove("ok"); }
+            let text = serde_json::to_string(&reply).map_err(|e| e.to_string())? + "\n";
+            let counts: Vec<String> = crate::db::SYNCED.iter()
+                .map(|t| format!("{} {t}", reply["tables"][*t].as_array().map_or(0, Vec::len))).collect();
+            match args.pos(0).filter(|p| *p != "-") {
+                Some(path) => {
+                    // The export is the user's whole log, unencrypted: only they may read it.
+                    config::write_private(std::path::Path::new(path), &text)?;
+                    eprintln!("exported {} to {path}", counts.join(", "));
+                }
+                None => {
+                    print!("{text}");
+                    eprintln!("exported {}", counts.join(", "));
+                }
+            }
+        }
+        "import" => {
+            let text = read_input(args.pos(0))?;
+            let dump: Value = serde_json::from_str(&text).map_err(|e| format!("not a Plate export: {e}"))?;
+            if dump["format"] != crate::backup::FORMAT {
+                return Err("not a Plate export (made by `food export`)".to_string());
+            }
+            let mut restored: HashMap<String, u64> = HashMap::new();
+            let mut skipped = 0;
+            let mut first = true;
+            for table in crate::db::SYNCED {
+                for chunk in dump["tables"][*table].as_array().cloned().unwrap_or_default().chunks(2000) {
+                    let mut request = json!({"cmd": "restore", "tables": {*table: chunk}});
+                    if first {
+                        request["profile"] = dump["profile"].clone();
+                        request["aliases"] = dump["aliases"].clone();
+                        first = false;
+                    }
+                    let reply = call(request)?;
+                    *restored.entry(table.to_string()).or_default() += reply["restored"][*table].as_u64().unwrap_or(0);
+                    skipped += reply["skipped_older"].as_u64().unwrap_or(0);
+                }
+            }
+            let counts: Vec<String> = crate::db::SYNCED.iter().map(|t| format!("{} {t}", restored.get(*t).copied().unwrap_or(0))).collect();
+            println!("restored {}; {skipped} rows skipped because this database has the same or newer copies", counts.join(", "));
+        }
         other => return Err(format!("unknown command {other:?}; run `food --help` for the list")),
+    }
+    Ok(())
+}
+
+/// A file's text, or stdin for no path or "-".
+fn read_input(path: Option<&str>) -> Result<String, String> {
+    match path.filter(|p| *p != "-") {
+        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("can't read {path}: {e}")),
+        None => {
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?;
+            Ok(text)
+        }
+    }
+}
+
+fn health_command(args: &Args, json_out: bool) -> Result<(), String> {
+    match args.pos(0) {
+        Some("refresh") => {
+            let reply = healthpull::refresh()?;
+            if json_out { print_json(&reply) } else { println!("{}", healthpull::summary(&reply)) }
+        }
+        Some("import") => {
+            let text = read_input(args.pos(1))?;
+            let format = args.get("format").or_else(|| {
+                args.pos(1).and_then(|p| p.rsplit('.').next()).filter(|ext| matches!(*ext, "json" | "csv"))
+            });
+            let parsed = healthimport::parse(&text, format)?;
+            let mut profile = parsed["profile"].as_object().cloned().unwrap_or_default();
+            if let Some(dob) = args.get("birth-date") { profile.insert("dob".into(), json!(dob)); }
+            if let Some(sex) = args.get("sex") { profile.insert("sex".into(), json!(sex)); }
+            if let Some(h) = args.number("height-cm")? { profile.insert("height_cm".into(), json!(h)); }
+            let days = parsed["days"].as_array().cloned().unwrap_or_default();
+            let (mut written, mut skipped, mut goals, mut ignored) = (0, 0, Value::Null, Vec::new());
+            let batches: Vec<&[Value]> = if days.is_empty() { vec![&[]] } else { days.chunks(500).collect() };
+            for (i, batch) in batches.into_iter().enumerate() {
+                let mut request = json!({"cmd": "health", "days": batch});
+                if i == 0 { request["profile"] = Value::Object(profile.clone()); }
+                let reply = call(request)?;
+                written += reply["days_written"].as_u64().unwrap_or(0);
+                skipped += reply["days_skipped"].as_u64().unwrap_or(0);
+                ignored.extend(reply["profile_ignored"].as_array().cloned().unwrap_or_default());
+                goals = reply["goals"].clone();
+            }
+            let reply = json!({"days_read": days.len(), "days_written": written, "days_skipped": skipped,
+                               "ignored_columns": parsed["ignored_columns"], "profile_ignored": ignored, "goals": goals});
+            if json_out { print_json(&reply); return Ok(()); }
+            println!("read {} days: {written} new or changed, {skipped} skipped (no valid day, or over 400 days old)", days.len());
+            let unused: Vec<&str> = parsed["ignored_columns"].as_array().map(|l| l.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            if !unused.is_empty() { println!("ignored columns: {}", unused.join(", ")); }
+            if !ignored.is_empty() {
+                let names: Vec<&str> = ignored.iter().filter_map(Value::as_str).collect();
+                println!("ignored profile values (out of range or malformed): {}", names.join(", "));
+            }
+            print!("{}", format_goals(&goals));
+        }
+        _ => return Err(args.usage("use food health import [FILE] or food health refresh")),
+    }
+    Ok(())
+}
+
+/// `food goals profile key=value ...`: weight, height, age or birth date, sex, activity.
+fn profile_changes(args: &Args) -> Result<Value, String> {
+    let mut set = json!({});
+    for pair in &args.positional[1..] {
+        let (key, value) = pair.split_once('=').ok_or_else(|| args.usage(format!("goals profile wants key=value, not {pair:?}")))?;
+        let value = value.trim();
+        if matches!(value, "" | "none") {
+            let key = match key { "weight" => "weight_kg", "height" => "height_cm", "birth_date" | "birthday" => "dob", "activity" => "activity_factor", k => k };
+            set[key] = Value::Null;
+            if key == "age" { set["age_on"] = Value::Null; }
+            continue;
+        }
+        let number = |text: &str| text.parse::<f64>().map_err(|_| args.usage(format!("{key} needs a number, not {value:?}")));
+        let with_unit = |units: &[(&str, f64)]| -> Result<f64, String> {
+            for (suffix, factor) in units {
+                if let Some(n) = value.strip_suffix(suffix) {
+                    return Ok(number(n.trim())? * factor);
+                }
+            }
+            number(value)
+        };
+        match key {
+            "weight" | "weight_kg" => {
+                set["weight_kg"] = json!(with_unit(&[("kg", 1.0), ("lbs", 0.453_592_37), ("lb", 0.453_592_37)])?);
+            }
+            "height" | "height_cm" => set["height_cm"] = json!(with_unit(&[("cm", 1.0), ("in", 2.54), ("m", 100.0)])?),
+            "age" => set["age"] = json!(number(value)?),
+            "birth_date" | "birthday" | "dob" => set["dob"] = json!(value),
+            "sex" => set["sex"] = json!(value),
+            "activity" | "activity_factor" => {
+                set["activity_factor"] = json!(match value {
+                    "sedentary" => 1.2,
+                    "light" => 1.375,
+                    "moderate" => 1.55,
+                    "active" => 1.725,
+                    "very_active" | "very-active" => 1.9,
+                    v => number(v)?,
+                });
+            }
+            other => return Err(args.usage(format!("unknown profile key {other:?}; use weight, height, age, birth_date, sex or activity"))),
+        }
+    }
+    Ok(set)
+}
+
+fn format_profile(p: &Value) -> String {
+    let field = |key: &str, label: &str, unit: &str| p[key].as_f64().map(|x| format!("{label} {}{unit}", amount(x)))
+        .or_else(|| p[key].as_str().map(|s| format!("{label} {s}")));
+    let parts: Vec<String> = [field("weight_kg", "weight", " kg"), field("height_cm", "height", " cm"), field("dob", "born", ""),
+                              field("age", "age", ""), field("sex", "sex", ""),
+                              p["activity_factor"].as_f64().map(|f| format!("activity x{}", crate::store::trim_number(f)))]
+        .into_iter().flatten().collect();
+    format!("profile: {}\n", if parts.is_empty() { "empty".to_string() } else { parts.join(" · ") })
+}
+
+fn config_command(json_out: bool) -> Result<(), String> {
+    let c = config::get();
+    let zone = crate::tz::load(c.timezone.as_deref());
+    let key = match crate::db::source() {
+        Ok(source) => source.describe(),
+        // Only the service has its credential; from the CLI's side that's expected.
+        Err(_) if c.encryption == config::Encryption::Credential => {
+            format!("SQLCipher, key from the service's systemd credential {:?}", c.credential)
+        }
+        Err(error) => format!("not ready: {error}"),
+    };
+    let service = call(json!({"cmd": "config"}));
+    let me = unsafe { libc::getuid() };
+    let mut uids = vec![format!("{me} (you)"), "0 (root)".to_string()];
+    for uid in c.socket_uids.iter().filter(|u| **u != me && **u != 0).map(u32::to_string) {
+        if !uids.contains(&uid) {
+            uids.push(uid);
+        }
+    }
+    let value = json!({
+        "config_file": c.file, "data_dir": c.data_dir, "database": c.database, "listen": c.listen, "socket": c.socket,
+        "socket_uids": c.socket_uids, "timezone": c.timezone, "timezone_resolved": zone.as_ref().map(|z| z.name.clone()).ok(),
+        "encryption": c.encryption.name(), "key": key, "key_file": c.key_file, "credential": c.credential, "cache_dir": c.cache_dir,
+        "user_agent": c.user_agent(), "health_command": c.health_command, "health_owner": c.health_owner,
+        "service": service.as_ref().ok().map(|s| json!({"timezone": s["timezone"], "database": s["database"], "version": s["version"]})),
+    });
+    if json_out {
+        print_json(&value);
+        return Ok(());
+    }
+    let show = |p: &std::path::Path| p.display().to_string();
+    let lines = [
+        ("config file", c.file.as_deref().map(show).unwrap_or_else(|| format!("none (defaults and FOOD_* variables); `food init` writes {}",
+            config::user_config_path(&|n| std::env::var(n).ok()).display()))),
+        ("data_dir", show(&c.data_dir)),
+        ("database", show(&c.database)),
+        ("encryption", format!("{} → {key}", c.encryption.name())),
+        ("listen", c.listen.clone()),
+        ("socket", show(&c.socket)),
+        ("socket_uids", uids.join(", ")),
+        ("timezone", match (&c.timezone, &zone) {
+            (Some(name), Ok(_)) => name.clone(),
+            (None, Ok(z)) => format!("{} (the system zone)", z.name),
+            (_, Err(e)) => format!("error: {e}"),
+        }),
+        ("cache_dir", show(&c.cache_dir)),
+        ("user agent", c.user_agent()),
+        ("health_command", c.health_command.clone().unwrap_or_else(|| "health (for `food health refresh` only)".into())),
+        ("health_owner", c.health_owner.clone().unwrap_or_else(|| "inferred from device names".into())),
+        ("service", match &service {
+            Ok(s) => format!("running: version {}, time zone {}, database {}", s["version"], s["timezone"].as_str().unwrap_or("?"), s["database"].as_str().unwrap_or("?")),
+            Err(e) => format!("not reachable: {}", e.lines().next().unwrap_or("")),
+        }),
+    ];
+    for (label, value) in lines {
+        println!("{label:<15} {value}");
     }
     Ok(())
 }
@@ -371,6 +608,12 @@ fn goals_command(args: &Args, json_out: bool) -> Result<(), String> {
         None => {
             let reply = call(json!({"cmd": "goals"}))?;
             if json_out { print_json(&reply) } else { print!("{}", format_goals(&reply["goals"])) }
+            return Ok(());
+        }
+        Some("profile") => {
+            // With no pairs, this just shows the profile.
+            let reply = call(json!({"cmd": "profile", "set": profile_changes(args)?}))?;
+            if json_out { print_json(&reply) } else { print!("{}{}", format_profile(&reply["profile"]), format_goals(&reply["goals"])) }
             return Ok(());
         }
         Some("auto") => json!({"mode": "auto"}),
@@ -552,9 +795,14 @@ fn format_goals(g: &Value) -> String {
     out.push_str(&format!("overrides: {}\n", if overrides.is_empty() { "none".to_string() } else { overrides.join(" ") }));
     let b = &g["basis"];
     if b["bmr"].is_number() {
-        out.push_str(&format!("basis: {} kg ({}), {} cm, {} y, {} · BMR {} + active {} = TDEE {}\n",
+        let activity = match (b["active_kcal_avg14"].as_f64(), b["activity_factor"].as_f64()) {
+            (Some(active), _) => format!("+ active {}", num(active)),
+            (None, Some(f)) => format!("x {}", crate::store::trim_number(f)),
+            (None, None) => "+ active ?".to_string(),
+        };
+        out.push_str(&format!("basis: {} kg ({}), {} cm, {} y, {} · BMR {} {} = TDEE {}\n",
             amount(get(b, "weight_kg")), b["weight_day"].as_str().unwrap_or("?"), amount(get(b, "height_cm")), b["age"], b["sex"].as_str().unwrap_or("?"),
-            num(get(b, "bmr")), b["active_kcal_avg14"].as_f64().map(num).unwrap_or_else(|| "?".into()), num(get(b, "tdee"))));
+            num(get(b, "bmr")), activity, num(get(b, "tdee"))));
     }
     if let Some(note) = b["note"].as_str() { out.push_str(&format!("  {note}\n")); }
     let micros: Vec<String> = nutrients::ALL.iter().filter(|n| matches!(n.group, "mineral" | "vitamin") && !g["limits"].as_array().is_some_and(|l| l.contains(&json!(n.key))))

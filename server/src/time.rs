@@ -1,6 +1,8 @@
-//! Clocks and calendar days. Shlok's days are America/Chicago days; the US rules (second Sunday in
-//! March to first Sunday in November, switching at 2:00 local) are built in, so no tz database.
+//! Clocks and calendar days. Days, meals and "today" are in the configured time zone (the
+//! `timezone` setting, else the system zone); see tz.rs.
 
+use crate::tz::Zone;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> i64 {
@@ -18,30 +20,73 @@ pub fn now_utc() -> String {
     hours_from_now(0)
 }
 
-/// Chicago's UTC offset in hours at a UTC instant: -5 in daylight time, -6 otherwise.
-pub fn chicago_offset(ms: i64) -> i64 {
-    let seconds = ms.div_euclid(1000);
-    let (year, _, _) = civil_from_days(seconds.div_euclid(86_400));
-    // DST starts at 2:00 CST (08:00 UTC) and ends at 2:00 CDT (07:00 UTC).
-    let start = (nth_sunday(year, 3, 2) * 86_400) + 8 * 3600;
-    let end = (nth_sunday(year, 11, 1) * 86_400) + 7 * 3600;
-    if seconds >= start && seconds < end { -5 } else { -6 }
+static ZONE: OnceLock<Zone> = OnceLock::new();
+
+/// Sets the zone for this process. Call once, at startup, before anything asks for a day.
+pub fn set_zone(zone: Zone) {
+    let _ = ZONE.set(zone);
 }
 
-fn nth_sunday(year: i64, month: i64, n: i64) -> i64 {
-    let first = days_from_civil(year, month, 1);
-    let weekday = (first + 4).rem_euclid(7); // 0 = Sunday; 1970-01-01 was a Thursday
-    first + (7 - weekday) % 7 + 7 * (n - 1)
+/// The configured zone, loaded on first use. A zone that can't be loaded falls back to UTC with a
+/// warning; `food serve` checks the setting first, so this only happens to the CLI.
+fn global() -> &'static Zone {
+    ZONE.get_or_init(|| {
+        if cfg!(test) {
+            // Tests run in America/Chicago unless they say otherwise (with_zone).
+            return Zone::posix("America/Chicago", "CST6CDT,M3.2.0,M11.1.0").unwrap();
+        }
+        let setting = crate::config::get().timezone.clone();
+        crate::tz::load(setting.as_deref()).unwrap_or_else(|error| {
+            eprintln!("food: {error}; using UTC (set timezone in the config)");
+            Zone::utc()
+        })
+    })
 }
 
-/// Days since 1970-01-01 of the Chicago calendar day at `ms`.
+#[cfg(test)]
+thread_local! {
+    static OVERRIDE: std::cell::RefCell<Option<Zone>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work` with another zone on this thread (tests).
+#[cfg(test)]
+pub fn with_zone<T>(zone: Zone, work: impl FnOnce() -> T) -> T {
+    let previous = OVERRIDE.with(|o| o.replace(Some(zone)));
+    let out = work();
+    OVERRIDE.with(|o| *o.borrow_mut() = previous);
+    out
+}
+
+fn offset_seconds(ms: i64) -> i64 {
+    #[cfg(test)]
+    if let Some(offset) = OVERRIDE.with(|o| o.borrow().as_ref().map(|z| z.offset(ms.div_euclid(1000)))) {
+        return i64::from(offset);
+    }
+    i64::from(global().offset(ms.div_euclid(1000)))
+}
+
+/// The zone's name, such as America/Chicago.
+pub fn zone_name() -> String {
+    #[cfg(test)]
+    if let Some(name) = OVERRIDE.with(|o| o.borrow().as_ref().map(|z| z.name.clone())) {
+        return name;
+    }
+    global().name.clone()
+}
+
+/// The zone's UTC offset at `ms`, in seconds east of UTC.
+pub fn utc_offset(ms: i64) -> i64 {
+    offset_seconds(ms)
+}
+
+/// Days since 1970-01-01 of the local calendar day at `ms`.
 pub fn local_days(ms: i64) -> i64 {
-    (ms.div_euclid(1000) + chicago_offset(ms) * 3600).div_euclid(86_400)
+    (ms.div_euclid(1000) + offset_seconds(ms)).div_euclid(86_400)
 }
 
-/// Minutes since local midnight in Chicago at `ms`.
+/// Minutes since local midnight at `ms`.
 pub fn local_minutes(ms: i64) -> i64 {
-    (ms.div_euclid(1000) + chicago_offset(ms) * 3600).rem_euclid(86_400) / 60
+    (ms.div_euclid(1000) + offset_seconds(ms)).rem_euclid(86_400) / 60
 }
 
 pub fn today() -> String {
@@ -134,16 +179,40 @@ mod tests {
     #[test]
     fn chicago_days_follow_daylight_time() {
         // 2026: DST from March 8 to November 1.
-        assert_eq!(chicago_offset(ms(2026, 7, 1, 12, 0)), -5);
-        assert_eq!(chicago_offset(ms(2026, 1, 1, 12, 0)), -6);
-        assert_eq!(chicago_offset(ms(2026, 3, 8, 7, 59)), -6);
-        assert_eq!(chicago_offset(ms(2026, 3, 8, 8, 0)), -5);
-        assert_eq!(chicago_offset(ms(2026, 11, 1, 6, 59)), -5);
-        assert_eq!(chicago_offset(ms(2026, 11, 1, 7, 0)), -6);
+        assert_eq!(utc_offset(ms(2026, 7, 1, 12, 0)), -5 * 3600);
+        assert_eq!(utc_offset(ms(2026, 1, 1, 12, 0)), -6 * 3600);
+        assert_eq!(utc_offset(ms(2026, 3, 8, 7, 59)), -6 * 3600);
+        assert_eq!(utc_offset(ms(2026, 3, 8, 8, 0)), -5 * 3600);
+        assert_eq!(utc_offset(ms(2026, 11, 1, 6, 59)), -5 * 3600);
+        assert_eq!(utc_offset(ms(2026, 11, 1, 7, 0)), -6 * 3600);
         // 03:00 UTC on Nov 8 is still Nov 7 in Chicago.
         assert_eq!(day_of(ms(2026, 11, 8, 3, 0)), "2026-11-07");
         assert_eq!(day_of(ms(2026, 11, 8, 6, 0)), "2026-11-08");
         assert_eq!(local_minutes(ms(2026, 11, 8, 14, 30)), 8 * 60 + 30);
+    }
+
+    #[test]
+    fn other_zones_move_days_and_meals() {
+        let kolkata = Zone::posix("Asia/Kolkata", "IST-5:30").unwrap();
+        with_zone(kolkata, || {
+            assert_eq!(zone_name(), "Asia/Kolkata");
+            // 20:00 UTC on Nov 8 is 01:30 on Nov 9 in India, and 14:00 on Nov 8 in Chicago.
+            assert_eq!(day_of(ms(2026, 11, 8, 20, 0)), "2026-11-09");
+            assert_eq!(local_minutes(ms(2026, 11, 8, 20, 0)), 90);
+            assert_eq!(meal_at(ms(2026, 11, 8, 20, 0)), "breakfast");
+            assert_eq!(meal_at(ms(2026, 11, 8, 8, 0)), "lunch"); // 13:30
+            assert_eq!(meal_at(ms(2026, 11, 8, 13, 0)), "dinner"); // 18:30
+            assert_eq!(today(), day_of(now_ms()));
+        });
+        let sydney = Zone::posix("Australia/Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3").unwrap();
+        with_zone(sydney, || {
+            // 13:30 UTC on Dec 31 is 00:30 on Jan 1 in Sydney (daylight time, UTC+11).
+            assert_eq!(day_of(ms(2026, 12, 31, 13, 30)), "2027-01-01");
+            assert_eq!(day_of(ms(2026, 12, 31, 12, 30)), "2026-12-31");
+        });
+        // Back to Chicago outside.
+        assert_eq!(day_of(ms(2026, 11, 8, 20, 0)), "2026-11-08");
+        assert_eq!(zone_name(), "America/Chicago");
     }
 
     #[test]

@@ -1,6 +1,7 @@
-//! `food seed-usda`, run as crabcake: downloads the FoodData Central Foundation, SR Legacy and
-//! FNDDS survey CSV zips into ~/.cache/plate, maps them to our nutrient keys per 100 g with USDA
-//! portions, and streams them to the service in batches. Safe to rerun.
+//! `food seed-usda`, run as any user the socket answers: downloads the FoodData Central
+//! Foundation, SR Legacy and FNDDS survey CSV zips into the cache dir (`cache_dir`, default
+//! ~/.cache/plate), maps them to our nutrient keys per 100 g with USDA portions, and streams them
+//! to the service in batches. Safe to rerun; downloads already in the cache are reused.
 
 use crate::socket::call;
 use serde_json::{json, Map, Value};
@@ -40,12 +41,11 @@ const ALA: &[i64] = &[1404, 1270];
 const LONG_OMEGA3: &[i64] = &[1278, 1272, 1280]; // EPA, DHA, DPA
 
 pub fn cache_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join(".cache/plate")
+    crate::config::get().cache_dir.clone()
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(600)).user_agent("Plate/1.0 (shlokbhakta1@gmail.com)").build()
+    ureq::AgentBuilder::new().timeout(Duration::from_secs(600)).user_agent(&crate::config::get().user_agent()).build()
 }
 
 /// Zip names for each kind from the download page, newest first.
@@ -270,6 +270,9 @@ fn load(kind: &str, data_type: &str, zip: &mut Zip) -> Result<Vec<Value>, String
 }
 
 pub fn seed() -> Result<(), String> {
+    // Fail early, before a long download, if the service isn't there.
+    call(json!({"cmd": "ping"}))?;
+    eprintln!("USDA FoodData Central (public domain); cache {}", cache_dir().display());
     let found = discover();
     let mut sources = Vec::new();
     let mut total = 0;

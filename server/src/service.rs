@@ -599,22 +599,88 @@ pub fn favorite(state: &State, id: &str, on: bool) -> Result<Value, String> {
 
 // MARK: Health context
 
-/// From `food health-refresh`: {profile, days: [{day, weight_kg, active_kcal, basal_kcal, steps, exercise_min}]}.
+/// The profile keys the server keeps, each checked: (key, what it must be).
+const PROFILE_KEYS: &[(&str, &str)] = &[
+    ("dob", "a YYYY-MM-DD birth date"),
+    ("sex", "male or female"),
+    ("height_cm", "a height from 50 to 272 cm"),
+    ("weight_kg", "a weight from 20 to 450 kg"),
+    ("age", "an age from 14 to 110"),
+    ("activity_factor", "an activity factor from 1.0 to 2.5"),
+    ("weight_day", "a YYYY-MM-DD day"),
+    ("height_day", "a YYYY-MM-DD day"),
+    ("age_on", "a YYYY-MM-DD day"),
+    ("active_through", "a YYYY-MM-DD day"),
+];
+
+/// One profile value, checked. Ok(None) clears the key; Err says what it must be.
+fn profile_value(key: &str, value: &Value) -> Result<Option<Value>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let what = PROFILE_KEYS.iter().find(|(k, _)| *k == key).map(|(_, w)| *w).ok_or_else(|| {
+        let known: Vec<&str> = PROFILE_KEYS.iter().map(|(k, _)| *k).collect();
+        format!("unknown profile key {key:?}; known: {}", known.join(", "))
+    })?;
+    let fail = || format!("profile {key} must be {what}");
+    let range = |lo: f64, hi: f64| value.as_f64().filter(|x| (lo..=hi).contains(x)).map(|x| json!(nutrients::round(x))).ok_or_else(fail);
+    Ok(Some(match key {
+        "sex" => match value.as_str().map(str::to_ascii_lowercase).as_deref() {
+            Some("male" | "m") => json!("male"),
+            Some("female" | "f") => json!("female"),
+            _ => return Err(fail()),
+        },
+        "height_cm" => range(50.0, 272.0)?,
+        "weight_kg" => range(20.0, 450.0)?,
+        "age" => range(14.0, 110.0)?,
+        "activity_factor" => range(1.0, 2.5)?,
+        _ => {
+            let day = value.as_str().map(|d| d.get(..10).unwrap_or(d)).and_then(time::parse_day).map(time::format_day).ok_or_else(fail)?;
+            json!(day)
+        }
+    }))
+}
+
+/// Merges `changes` into the stored profile: a value sets its key, null clears it. With `strict`
+/// a bad value is an error; otherwise it's skipped and named in the returned list.
+fn merge_profile(db: &Connection, changes: &Value, strict: bool) -> Result<(Value, Vec<String>), String> {
+    let mut profile: Value = db::meta_get(db, "profile").and_then(|p| serde_json::from_str(&p).ok()).filter(Value::is_object).unwrap_or(json!({}));
+    let mut ignored = Vec::new();
+    if let Some(changes) = changes.as_object() {
+        for (key, value) in changes {
+            let key = if key == "birth_date" { "dob" } else { key.as_str() };
+            match profile_value(key, value) {
+                Ok(Some(v)) => { profile[key] = v; }
+                Ok(None) => { profile.as_object_mut().map(|o| o.remove(key)); }
+                Err(e) if strict => return Err(e),
+                Err(_) => ignored.push(key.to_string()),
+            }
+        }
+        db::meta_set(db, "profile", &profile.to_string())?;
+    }
+    Ok((profile, ignored))
+}
+
+/// Health data from `food health import`, `food health refresh` or `POST /v1/health_days`:
+/// {profile?, days: [{day, weight_kg, active_kcal, basal_kcal, steps, exercise_min}]}. The profile
+/// is merged into the stored one; days replace the stored rows for those days.
 pub fn health(state: &State, push: &Value) -> Result<Value, String> {
     state.write(|db| {
         let now = time::now_ms();
-        let profile = push["profile"].clone();
-        if profile.is_object() {
-            db::meta_set(db, "profile", &profile.to_string())?;
-        }
+        let (_, ignored) = merge_profile(db, &push["profile"], false)?;
         let oldest = time::add_days(&time::today(), -400).unwrap_or_default();
-        let mut written = 0;
+        let newest = time::add_days(&time::today(), 1).unwrap_or_default();
+        let (mut written, mut skipped) = (0, 0);
         for day in push["days"].as_array().cloned().unwrap_or_default() {
-            let Some(d) = day["day"].as_str().and_then(time::parse_day).map(time::format_day) else { continue };
-            if d < oldest {
+            let Some(d) = day["day"].as_str().or(day["date"].as_str()).and_then(time::parse_day).map(time::format_day) else {
+                skipped += 1;
+                continue;
+            };
+            if d < oldest || d > newest {
+                skipped += 1;
                 continue;
             }
-            let number = |k: &str| day[k].as_f64().map(|x| (x * 10.0).round() / 10.0);
+            let number = |k: &str| day[k].as_f64().filter(|x| (0.0..=1e7).contains(x)).map(|x| (x * 10.0).round() / 10.0);
             let mut row = json!({"id": d, "day": d, "weight_kg": number("weight_kg"), "active_kcal": number("active_kcal"),
                                  "basal_kcal": number("basal_kcal"), "steps": number("steps"), "exercise_min": number("exercise_min"),
                                  "updated_at": now, "deleted": false});
@@ -634,7 +700,22 @@ pub fn health(state: &State, push: &Value) -> Result<Value, String> {
             store::put(db, "health_days", &json!({"id": row["id"], "day": row["day"], "deleted": true, "updated_at": now}))?;
         }
         let goals = goals::recompute(db)?;
-        Ok(json!({"days_written": written, "days_pruned": stale.len(), "goals": goals}))
+        Ok(json!({"days_written": written, "days_skipped": skipped, "days_pruned": stale.len(), "profile_ignored": ignored, "goals": goals}))
+    })
+}
+
+/// `food goals profile key=value ...`: sets body facts by hand, for goals without a health source.
+pub fn set_profile(state: &State, changes: &Value) -> Result<Value, String> {
+    let mut changes = changes.clone();
+    // A weight or age given now is as of today, in the service's zone.
+    for (key, on) in [("weight_kg", "weight_day"), ("age", "age_on")] {
+        if changes[key].is_number() && changes[on].is_null() {
+            changes[on] = json!(time::today());
+        }
+    }
+    state.write(|db| {
+        let (profile, _) = merge_profile(db, &changes, true)?;
+        Ok(json!({"profile": profile, "goals": goals::recompute(db)?}))
     })
 }
 
@@ -692,6 +773,61 @@ mod tests {
         assert_eq!(goals["targets"]["protein"], json!(180.0));
         let cleared = update_goals(&state, &json!({"plan": "maintain", "overrides": {"protein": null}})).unwrap();
         assert_eq!(cleared["targets"]["protein"], json!((116.1_f64 * 1.8).round()));
+    }
+
+    #[test]
+    fn imported_days_and_a_hand_set_profile_drive_the_goals() {
+        let state = state();
+        // No health source at all: the default, and a note that says how to fix it.
+        let goals = goals::recompute(&state.lock()).unwrap();
+        assert_eq!(goals["targets"]["kcal"], json!(goals::DEFAULT_KCAL));
+        assert!(goals["basis"]["note"].as_str().unwrap().contains("food goals profile"), "{}", goals["basis"]["note"]);
+        // A profile by hand: Mifflin-St Jeor x the activity factor.
+        let out = set_profile(&state, &json!({"weight_kg": 70, "height_cm": 165, "age": 35, "age_on": time::today(), "sex": "f",
+                                              "weight_day": time::today()})).unwrap();
+        let bmr: f64 = 10.0 * 70.0 + 6.25 * 165.0 - 5.0 * 35.0 - 161.0;
+        assert_eq!(out["goals"]["basis"]["bmr"], json!(bmr.round()));
+        assert_eq!(out["goals"]["basis"]["tdee"], json!((bmr * 1.35).round()));
+        let out = set_profile(&state, &json!({"activity_factor": 1.55})).unwrap();
+        assert_eq!(out["goals"]["basis"]["tdee"], json!((bmr * 1.55).round()));
+        assert!(set_profile(&state, &json!({"height_cm": 9000})).unwrap_err().contains("height"));
+        assert!(set_profile(&state, &json!({"shoe_size": 9})).is_err());
+        // Imported days: active energy replaces the factor, and a newer weighing wins.
+        let yesterday = time::add_days(&time::today(), -1).unwrap();
+        let days: Vec<Value> = (0..10).map(|i| json!({"day": time::add_days(&yesterday, -i).unwrap(), "active_kcal": 300, "steps": 6000})).collect();
+        let mut days = days;
+        days.push(json!({"day": time::today(), "weight_kg": 68.0}));
+        days.push(json!({"day": "1999-01-01", "weight_kg": 68.0}));
+        days.push(json!({"day": "not a day"}));
+        let out = health(&state, &json!({"days": days, "profile": {"birth_date": "1991-01-01", "height_cm": "tall"}})).unwrap();
+        assert_eq!(out["days_written"], 11);
+        assert_eq!(out["days_skipped"], 2);
+        assert_eq!(out["profile_ignored"], json!(["height_cm"]));
+        let basis = &out["goals"]["basis"];
+        assert_eq!(basis["active_kcal_avg14"], json!(300.0));
+        assert_eq!(basis["weight_kg"], json!(68.0));
+        assert_eq!(basis["height_cm"], json!(165.0));
+        // The birth date wins over the hand-set age.
+        assert_eq!(basis["age"], json!(time::age("1991-01-01", &time::today()).unwrap()));
+        // Clearing a key.
+        let out = set_profile(&state, &json!({"sex": null})).unwrap();
+        assert!(out["profile"].get("sex").is_none());
+        assert!(out["goals"]["basis"]["note"].as_str().unwrap().contains("sex"));
+    }
+
+    #[test]
+    fn days_follow_the_configured_zone() {
+        // Logged now in Tokyo, the entry's day is Tokyo's today, whatever Chicago says.
+        let tokyo = crate::tz::Zone::posix("Asia/Tokyo", "JST-9").unwrap();
+        time::with_zone(tokyo, || {
+            let state = state();
+            let out = log(&state, &[json!({"name": "Onigiri", "nutrients": {"kcal": 180}})]).unwrap();
+            let tokyo_today = time::format_day((time::now_ms() / 1000 + 9 * 3600).div_euclid(86_400));
+            assert_eq!(out["logged"][0]["entry"]["day"], json!(tokyo_today));
+            assert_eq!(out["today"]["date"], json!(tokyo_today));
+            assert_eq!(report(&state.lock(), 1).unwrap()["to"], json!(tokyo_today));
+            assert_eq!(nutrients::meta()["timezone"], "Asia/Tokyo");
+        });
     }
 
     #[test]

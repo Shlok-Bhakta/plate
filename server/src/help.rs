@@ -3,8 +3,9 @@
 
 use crate::nutrients;
 
-pub const OVERVIEW: &str = r#"food: Plate, Shlok's food log on crabcake. The iPhone app shows it; you do most of the logging,
-usually from a meal photo. Every write reaches his phone within a second.
+pub const OVERVIEW: &str = r#"food: Plate, a self-hosted food log. The iPhone app shows it; you (an agent or a script) do
+most of the logging, usually from a meal photo. Every write reaches the user's phone within a
+second.
 
 Commands
   today           the day so far: totals vs targets, entries by meal (with ids), low nutrients
@@ -12,35 +13,39 @@ Commands
   entries         list entries for a day or a range of days
   edit            change an entry's amount, meal, date, name, note or nutrients
   rm              delete entries
-  search          find foods: his own, then the USDA catalog, then Open Food Facts
+  search          find foods: the user's own, then the USDA catalog, then Open Food Facts
   barcode         look up a barcode and save the product as a food
-  suggest         what he usually has for a meal, and yesterday's same meal
+  suggest         what the user usually has for a meal, and yesterday's same meal
   food            saved foods: add (or update), list, fav, rm
   recipe          add or edit a recipe built from ingredients
-  goals           targets, plan (cut, maintain, bulk), overrides, auto or manual
+  goals           targets, plan (cut, maintain, bulk), overrides, body profile, auto or manual
   report          averages, adherence, weakest nutrients and trends over N days
   query           read-only SQL over the database
-  health-refresh  pull weight and activity from Health and recompute goals (a timer does this)
-  rotate-token    print a new app token (admin)
-  seed-usda       import the USDA catalog (admin)
-  serve           the service itself; systemd runs it (admin)
+  health          import daily weight and activity (CSV or JSON), or refresh from a health server
+  token           print a new app token (admin; `food rotate-token` is the same)
+  export          back up everything that syncs as one JSON file (admin)
+  import          restore a backup made by `food export` (admin)
+  seed-usda       download and import the USDA catalog (admin)
+  init            first-time setup: config file, data directory, database key (admin)
+  config          show the effective settings and whether the service answers (admin)
+  serve           the service itself (admin)
 
 Conventions
-  Dates      --date YYYY-MM-DD, today, yesterday or -N (N days ago), as America/Chicago days.
+  Dates      --date YYYY-MM-DD, today, yesterday or -N (N days ago), as days in the service's
+             time zone (`food config` shows it).
   Meals      --meal breakfast|lunch|dinner|snack. Omitted, it follows the clock: before 10:30
-             breakfast, before 15:00 lunch, before 21:00 dinner, else snack. When he says when
-             he ate, pass --meal and --date.
+             breakfast, before 15:00 lunch, before 21:00 dinner, else snack. When the user says
+             when they ate, pass --meal and --date.
   Output     readable text. --json prints the full JSON reply instead, except on `food log`,
              where --json means the items come on stdin; there, --json-out prints the reply.
   Ids        entries and foods have UUIDs. The 8 characters printed are enough (any unique
              prefix of 4 or more works).
   Nutrients  flags are the nutrient keys: --kcal 450 --protein 30, or --n key=value for any key.
-             A missing nutrient means unknown, which is not zero. Keys and units:
-             `food help nutrients`.
+             A missing nutrient means unknown, which is not zero. Keys: `food help nutrients`.
 
 Topics: `food help nutrients` (every key and unit), `food help photo` (= food log --help).
 Run `food <command> --help` before using a command for the first time; for a meal photo, read
-`food log --help` first.
+`food log --help` first. Setting up a server: `food init --help`.
 "#;
 
 pub const LOG: &str = r#"food log: add entries to the log.
@@ -58,8 +63,8 @@ Flags
   --food REF      a saved food: id (or prefix), or a source_ref such as fdc:173735,
                   off:<barcode> (only after `food barcode <barcode>`) or agent:<slug>.
   "name"          log by name. Needs at least --kcal. Saved as a food (source_ref
-                  agent:<name-and-brand-slug>), so he can re-log it in one tap; logging the same
-                  name again updates that food.
+                  agent:<name-and-brand-slug>), so the user can re-log it in one tap; logging
+                  the same name again updates that food.
   --grams G       the weight eaten. For --catalog and --food it sets the amount; for a name it
                   is recorded but does not scale the nutrients.
   --servings X    default 1. Nutrient flags are per serving and get multiplied by --servings.
@@ -76,7 +81,7 @@ Flags
 A meal photo (or "two eggs and toast")
   1. Name every item, including drinks, sauces, dressings, oil and butter. They're where
      estimates go wrong.
-  2. Estimate grams honestly from the plate (about 26 cm), utensils, his hand, packaging and
+  2. Estimate grams honestly from the plate (about 26 cm), utensils, a hand, packaging and
      typical portions. Don't round down to be kind. If something is ambiguous (fried or grilled,
      whole or skim), pick the likelier one and say which.
   3. Prefer --catalog, so micronutrients come from real data. A query matches the plainest food
@@ -145,7 +150,7 @@ What it shows
   Targets are for the whole day, so early in the day everything looks low.
 
 "What should I eat?": start from `food today` (what's left, the biggest gaps) and
-`food suggest`, then name a couple of real options he tends to eat, with rough numbers.
+`food suggest`, then name a couple of real options the user tends to eat, with rough numbers.
 
 Examples
   food today
@@ -207,7 +212,7 @@ Usage
   food rm <entry-id>... [--json]
 
 Takes one or more entry ids (8 characters is enough) and prints each removed entry. The delete
-syncs to his phone. There is no undo: to restore one, log it again. To delete a saved food,
+syncs to the phone. There is no undo: to restore one, log it again. To delete a saved food,
 use `food food rm`.
 
 Example
@@ -225,17 +230,17 @@ Flags
   --json      full Food objects (serving, portions, nutrients per serving, source_ref).
 
 Order
-  1. [mine <id>] his own foods with every query word in the name or brand, favorites (★) and
+  1. [mine <id>] the user's own foods with every query word in the name or brand, favorites (★) and
      the most logged first.
   2. [usda] the USDA catalog, plainest match first (the same ranking `food log --catalog`
-     uses). Its pick for a query can show as a [mine] line if he has logged it before.
+     uses). Its pick for a query can show as a [mine] line if the user logged it before.
   3. [off] Open Food Facts text search (branded products, 1.5 s budget; it keeps about a
      fifth of the list).
 Each line: tag, name, brand, one serving: kcal, P C F (g), then the source_ref.
 
 Notes
   - Nothing is saved until it's logged. Log a catalog result with
-    `food log --catalog fdc:ID --grams G`, and his own food with `food log --food <id>`.
+    `food log --catalog fdc:ID --grams G`, and the user's own food with `food log --food <id>`.
   - An [off] result can't be logged by its off: ref until `food barcode <digits>` saves it.
 
 Examples
@@ -248,8 +253,8 @@ pub const BARCODE: &str = r#"food barcode: look up a product by barcode.
 Usage
   food barcode <digits> [--json]
 
-Looks in his foods, then the cached Open Food Facts lookups, then Open Food Facts itself, and
-saves what it finds as one of his foods (it syncs and becomes a recent). 6 to 14 digits;
+Looks in the user's foods, then the cached Open Food Facts lookups, then Open Food Facts itself, and
+saves what it finds as one of the user's foods (it syncs and becomes a recent). 6 to 14 digits;
 leading zeros don't matter, so UPC-A and EAN-13 forms find the same food.
 
 Exit status: 0 found (prints the food, its portions and id); 2 not found (misses are cached
@@ -266,7 +271,7 @@ Example
   food barcode 0049000028911 && food log --food off:0049000028911 --servings 1
 "#;
 
-pub const SUGGEST: &str = r#"food suggest: what he usually has.
+pub const SUGGEST: &str = r#"food suggest: what the user usually has.
 
 Usage
   food suggest [--meal M] [--json]
@@ -284,7 +289,7 @@ Example
   food suggest --meal lunch
 "#;
 
-pub const FOOD: &str = r#"food food: his saved foods.
+pub const FOOD: &str = r#"food food: the user's saved foods.
 
 Usage
   food food add [--json] < food.json     add a food, or update one in place (with its id)
@@ -369,13 +374,17 @@ Usage
   food goals [--json]                       targets, limits, overrides and how they were set
   food goals plan cut|maintain|bulk         change the plan
   food goals set key=value [key=value ...]  override targets; key=auto clears an override
-  food goals auto                           targets follow his weight and activity (default)
+  food goals profile [key=value ...]        show or set body facts: weight, height, age, sex
+  food goals auto                           targets follow the profile and activity (default)
   food goals manual                         freeze the current targets
 
-Auto mode: BMR (Mifflin-St Jeor, from his latest weight, height and age) plus his 14-day
-average active energy is TDEE; cut is TDEE - 20%, bulk + 10%. Protein is 2.0 g/kg on a cut,
-else 1.8; fat 30% of kcal; carbs the rest; fiber 14 g per 1,000 kcal; micronutrients from the
-FDA daily values or his RDA. It recomputes after every health refresh.
+Auto mode: BMR (Mifflin-St Jeor, from the latest weight, height, age and sex) plus the 14-day
+average active energy is TDEE; with under 5 days of active energy, TDEE is BMR x the activity
+factor (default 1.35). Cut is TDEE - 20%, bulk + 10%. Protein is 2.0 g/kg on a cut, else 1.8;
+fat 30% of kcal; carbs the rest; fiber 14 g per 1,000 kcal; micronutrients from the FDA daily
+values or the RDA for the profile's sex. It recomputes after every profile change and health
+import or refresh. Nothing is guessed: with facts missing the target stays at 2,200 kcal and
+the basis note (shown by `food goals`) says what's missing.
 
 set keys
   <nutrient>=N   a target in that nutrient's unit (`food help nutrients`). Overrides win in
@@ -384,14 +393,25 @@ set keys
   water_ml=N     the daily water target in ml.
   plan=P, mode=M the same as `food goals plan P` and `food goals auto|manual`.
 
+profile keys (=none clears one; health data can set them too, see `food health --help`)
+  weight=N       kg, or with a unit: 172lb, 78kg. Counts as today's weighing; a later weighing
+                 from health data wins.
+  height=N       cm, or 70in, 1.78m.
+  age=N          years, counting up from today; birth_date=YYYY-MM-DD wins over it.
+  sex=male|female
+  activity=F     the TDEE factor without activity data: sedentary 1.2, light 1.375, moderate
+                 1.55, active 1.725, very_active 1.9, or a number from 1.0 to 2.5.
+
 Sodium, saturated fat, added sugar and cholesterol are limits (ceilings), not floors.
 
-Change goals only when he asks, and say what changed. Leave him in auto mode unless he asks.
+Change goals or the profile only when the user asks, and say what changed. Leave auto mode on
+unless they ask.
 
 Examples
   food goals
   food goals set protein=170 fiber=40
   food goals set protein=auto
+  food goals profile weight=172lb height=70in age=34 sex=female activity=light
 "#;
 
 pub const REPORT: &str = r#"food report: how the last N days went.
@@ -432,13 +452,14 @@ Tables
   foods, entries, goals, health_days   synced: id, version, updated_at (ms), deleted, data
       (the row's JSON). Always filter deleted = 0. Read fields with json_extract, such as
       json_extract(data, '$.nutrients.kcal'). Indexed copies as columns: entries.day
-      (America/Chicago YYYY-MM-DD), meal, food_id, logged_at; foods.kind, name, source_ref,
+      (the local day, YYYY-MM-DD), meal, food_id, logged_at; foods.kind, name, source_ref,
       barcode, favorite; health_days.day. goals has one row, id 'current'. health_days.data has
       weight_kg, active_kcal, basal_kcal, steps and exercise_min.
   catalog      the USDA foods, per 100 g: fdc_id, dataset (foundation, sr_legacy, survey),
                name, category, nutrients (JSON per 100 g), portions (JSON [{label, grams}]).
   catalog_fts  full-text index on catalog name and category; join on catalog_fts.rowid = fdc_id.
   off_cache    Open Food Facts lookups by barcode (food is null for a miss).
+  meta         key/value: version, profile (the body facts from `food goals profile`), catalog.
   List tables with: food query "SELECT name FROM sqlite_master WHERE type = 'table'"
   Columns with:     food query "SELECT name FROM pragma_table_info('entries')"
 
@@ -458,30 +479,76 @@ Examples
     WHERE catalog_fts MATCH 'lentils' LIMIT 10"
 "#;
 
-pub const HEALTH_REFRESH: &str = r#"food health-refresh: pull Health context and recompute goals.
+pub const HEALTH: &str = r#"food health: weight and activity for the goals.
 
 Usage
-  food health-refresh [--json]
+  food health import [FILE|-] [--format json|csv] [--birth-date D] [--sex S] [--height-cm N]
+  food health refresh [--json]
 
-Reads his date of birth, sex, height, weight and daily activity (active and basal energy,
-steps, exercise minutes, one source per day, Watch first) for the last 400 days through
-`health query`, sends them to the food service, and the service recomputes the auto goals.
-It prints the days sent and changed, the weight used and the new kcal and protein targets.
+import reads daily rows from a file (or stdin) and sends them to the service, which keeps 400
+days and recomputes the auto goals. Feed it from any app, spreadsheet or script; importing a
+day again replaces it. The iPhone app can push the same rows itself (POST /v1/health_days).
 
-A user timer (personal-food-health.timer) runs it every 30 minutes, so you rarely need to;
-run it when he has just weighed in and wants the goals updated now. It runs as crabcake: the
-food service never reads health.db, and must not. For deeper health questions (sleep,
-workouts, heart rate, weight trends), use the health skill.
+  CSV: a header row with day (or date) and any of weight_kg (or weight_lb), active_kcal,
+  basal_kcal, steps and exercise_min. Empty cells are unknown; other columns are ignored.
+    day,weight_kg,active_kcal,basal_kcal,steps,exercise_min
+    2026-11-07,72.4,520,1710,9120,34
+  JSON: a list of such objects, or {"days": [...], "profile": {...}}, where the profile has any
+  of birth_date (YYYY-MM-DD), sex (male or female), height_cm, weight_kg and activity_factor.
+  --birth-date, --sex and --height-cm set the profile from the command line.
+
+  Days are local days in the service's time zone. active_kcal is active energy (Apple Health's
+  "Active Energy", a watch's move calories), not the day's total. With 5 days of it in the last
+  14, TDEE is BMR plus its average; otherwise BMR x the activity factor (`food goals --help`).
+
+refresh is for setups with a separate Personal Health server: it runs that server's
+`health query` (the health_command setting) as the calling user, picks one source per day (a
+Watch first; another person's devices skipped, by the health_owner setting or the owner with
+the most Watch days), and pushes the last 400 days and the profile. A timer usually runs it.
+`food health-refresh` is the same command.
+
+Examples
+  food health import weight.csv --birth-date 1990-04-01 --sex female --height-cm 168
+  my-exporter --json | food health import - --format json
+  food health refresh
 "#;
 
-pub const ROTATE_TOKEN: &str = r#"food rotate-token: a new token for the iPhone app (admin).
+pub const TOKEN: &str = r#"food token: a new token for the iPhone app (admin).
 
 Usage
-  food rotate-token [grace-hours]
+  food token new [grace-hours]
+  food rotate-token [grace-hours]      the same
 
-Prints a new app token on stdout. Old tokens keep working for grace-hours (default 48), then
-stop. The app reads it from the gitignored app/Secrets.swift. Only rotate when he asks, and
-treat the token as a secret.
+Prints a new app token on stdout. Tokens issued before keep working for grace-hours (default
+48), then stop; 0 revokes them at once. The app sends it as "Authorization: Bearer <token>";
+the server keeps only its SHA-256. Treat it as a password, and only make one when the user
+asks.
+"#;
+
+pub const EXPORT: &str = r#"food export: back up the log as JSON (admin).
+
+Usage
+  food export [FILE|-]
+
+Writes everything that syncs (foods, recipes, entries, goals, health days and deletions), the
+food aliases and the profile as one JSON file (created with mode 600), or to stdout. It doesn't
+need the database key, so it's the way to back up an encrypted database, move to another
+machine or change the encryption. The USDA catalog and the Open Food Facts cache are left out
+(`food seed-usda` rebuilds the catalog). The file isn't encrypted: keep it private.
+
+Example
+  food export ~/plate-backup-$(date +%F).json
+"#;
+
+pub const IMPORT: &str = r#"food import: restore a backup made by `food export` (admin).
+
+Usage
+  food import FILE|-
+
+Restores each row unless the database already has the same or a newer copy (by updated_at),
+so it's safe to run twice, or into a database in use. The profile is restored only into an
+empty one. The app picks up restored rows on its next sync. To move to a new machine or a new
+key: `food init` and `food serve` there, then `food import` the export.
 "#;
 
 pub const SEED_USDA: &str = r#"food seed-usda: import the USDA catalog (admin).
@@ -489,9 +556,72 @@ pub const SEED_USDA: &str = r#"food seed-usda: import the USDA catalog (admin).
 Usage
   food seed-usda
 
-Downloads FoodData Central (Foundation, SR Legacy and FNDDS survey foods, newest complete
-release of each) into ~/.cache/plate as the caller, then streams it to the service. It's
-idempotent. Only a fresh database needs it.
+Downloads USDA FoodData Central (Foundation, SR Legacy and FNDDS survey foods, the newest
+complete release of each; public domain) into the cache dir (the cache_dir setting, default
+~/.cache/plate) as the caller, then streams it to the service. Downloads already in the cache
+are reused, and it's idempotent. A new database needs it once, for `food log --catalog` and
+search.
+"#;
+
+pub const INIT: &str = r#"food init: first-time setup (admin).
+
+Usage
+  food init [--data-dir DIR] [--listen ADDR] [--timezone ZONE] [--encryption keyfile|none]
+            [--force]
+
+Writes the config file (~/.config/plate/config.toml, or $FOOD_CONFIG), creates the data
+directory (mode 700) and, for an encrypted database, a random key file (mode 600), then prints
+the next steps. It doesn't need the service. Safe to rerun: an existing config and key are
+kept; --force rewrites the config, never the key.
+
+Flags
+  --data-dir DIR    default ~/.local/share/plate (or $XDG_DATA_HOME/plate).
+  --listen ADDR     the app's HTTP address, default 127.0.0.1:18792.
+  --timezone ZONE   an IANA zone such as Europe/Berlin; default the system zone.
+  --encryption E    keyfile (default): SQLCipher keyed by the new key file. none: plain SQLite.
+                    For a systemd credential, edit the config (see `food config --help`).
+
+Back up the key file: without it the database can't be read. `food export` makes a backup that
+doesn't need it.
+
+Then: `food serve`, `food token new`, `food seed-usda`.
+"#;
+
+pub const CONFIG: &str = r#"food config: the effective settings (admin).
+
+Usage
+  food config [--json]
+
+Prints every setting, the config file read, how the database is keyed, and whether the service
+answers (with its time zone). The config file is the first of $FOOD_CONFIG,
+~/.config/plate/config.toml and /etc/plate/config.toml: `key = value` lines, # comments.
+FOOD_<KEY> environment variables win over it. No file is needed; these are the defaults.
+
+Keys (environment variable)
+  data_dir        database and key file; ~/.local/share/plate         (FOOD_DATA_DIR)
+  database        the database file; <data_dir>/food.db                (FOOD_DB)
+  listen          the app's HTTP address; 127.0.0.1:18792              (FOOD_LISTEN)
+  socket          the CLI socket; $XDG_RUNTIME_DIR/plate/food.sock,
+                  else <data_dir>/food.sock (macOS)                    (FOOD_SOCKET)
+  socket_uids     other users (uids or names) the socket answers; the
+                  service's own user and root always are               (FOOD_SOCKET_UIDS)
+  timezone        IANA zone for days and meals; the system zone        (FOOD_TIMEZONE)
+  encryption      keyfile, systemd-credential, none or auto            (FOOD_ENCRYPTION)
+  key_file        64 hex digits, mode 600; <data_dir>/food.key         (FOOD_KEY_FILE)
+  credential      the systemd credential's name; food-key              (FOOD_CREDENTIAL)
+  cache_dir       USDA downloads; ~/.cache/plate                       (FOOD_CACHE_DIR)
+  off_contact     an email or URL for the Open Food Facts User-Agent   (FOOD_OFF_CONTACT)
+  health_command  the `health` CLI for `food health refresh`; health   (FOOD_HEALTH_COMMAND)
+  health_owner    whose devices count in a refresh; inferred           (FOOD_HEALTH_OWNER)
+
+encryption
+  keyfile             SQLCipher with the key in key_file. Protects a copied disk or backup of
+                      the database, not against your own user account, which can read the key.
+  systemd-credential  SQLCipher with the key from the service's systemd credential (for
+                      LoadCredentialEncrypted=, which can seal it to the machine's TPM).
+  none                plain SQLite: anyone who can read the file can read the log.
+  auto (default)      the credential if the service has one, else key_file if it exists.
+The CLI never opens the database (the service does), so only `food serve` needs the key.
 "#;
 
 pub const SERVE: &str = r#"food serve: the service (admin).
@@ -499,15 +629,13 @@ pub const SERVE: &str = r#"food serve: the service (admin).
 Usage
   food serve
 
-systemd runs it as personal-food.service (user health) with its database key; don't run it
-by hand. It answers the CLI on /run/personal-food/food.sock and the app on 127.0.0.1:18792
-(https://crabcake.taildb44.ts.net:8445 on the tailnet). Its encrypted database under
-/mnt/ssd/personal-health/food is off limits: read through `food query`.
+Runs in the foreground with the database open: the app's HTTP API on the listen address
+(default 127.0.0.1:18792) and the CLI's Unix socket. `food config` shows the settings. Keep it
+running with the systemd user unit or the launchd plist in the server's deploy/ directory.
+Reach it from the phone over HTTPS only (Tailscale serve, or a reverse proxy with TLS), never
+plain HTTP on the internet. Logs go to stderr: one line per request, paths only.
 
-Code: ~/Projects/food-tracker/server on crabcake is a copy. The source of truth is the Mac
-repo /Volumes/BlenderBuild/Projects/food-tracker. To reinstall, rsync the server from the Mac,
-`cargo build --release`, then `sudo ./deploy/install.sh`, getting sudo through the
-secret-drop skill.
+Agents shouldn't start, stop or restart it; read the database through `food query`.
 "#;
 
 /// Every command, with its help. `photo` is the meal-photo workflow in `food log --help`.
@@ -525,11 +653,22 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("goals", GOALS),
     ("report", REPORT),
     ("query", QUERY),
-    ("health-refresh", HEALTH_REFRESH),
-    ("rotate-token", ROTATE_TOKEN),
+    ("health", HEALTH),
+    ("token", TOKEN),
+    ("export", EXPORT),
+    ("import", IMPORT),
     ("seed-usda", SEED_USDA),
+    ("init", INIT),
+    ("config", CONFIG),
     ("serve", SERVE),
 ];
+
+/// Other names for commands, with the same help.
+pub const ALIASES: &[(&str, &str)] = &[("rotate-token", TOKEN), ("health-refresh", HEALTH)];
+
+fn command_help(name: &str) -> Option<&'static str> {
+    COMMANDS.iter().chain(ALIASES).find(|(c, _)| *c == name).map(|(_, text)| *text)
+}
 
 pub fn is_help(arg: &str) -> bool {
     arg == "-h" || arg == "--help"
@@ -569,7 +708,7 @@ pub fn topic(name: &str) -> Option<String> {
         "nutrients" | "nutrient" => Some(nutrients()),
         "photo" | "photos" | "meal" => Some(LOG.to_string()),
         "help" => Some(OVERVIEW.to_string()),
-        _ => COMMANDS.iter().find(|(c, _)| *c == name).map(|(_, text)| text.to_string()),
+        _ => command_help(name).map(str::to_string),
     }
 }
 
@@ -592,7 +731,7 @@ pub fn requested(raw: &[String]) -> Option<Result<String, String>> {
         });
     }
     if raw[1..].iter().any(|a| is_help(a)) {
-        return Some(COMMANDS.iter().find(|(c, _)| c == first).map(|(_, text)| text.to_string())
+        return Some(command_help(first).map(str::to_string)
             .ok_or_else(|| format!("unknown command {first:?}; run `food --help` for the list")));
     }
     None
@@ -642,7 +781,13 @@ mod tests {
         for line in [&[][..], &["-h"], &["--help"], &["help"], &["help", "--help"]] {
             assert_eq!(requested(&args(line)), Some(Ok(OVERVIEW.to_string())), "{line:?}");
         }
-        assert!(OVERVIEW.lines().count() <= 45);
+        assert!(OVERVIEW.lines().count() <= 50);
+        assert!(OVERVIEW.lines().all(|l| l.chars().count() <= 100));
+        assert_eq!(requested(&args(&["rotate-token", "--help"])), Some(Ok(TOKEN.to_string())));
+        assert_eq!(requested(&args(&["help", "health-refresh"])), Some(Ok(HEALTH.to_string())));
+        for (key, var, _) in crate::config::KEYS {
+            assert!(CONFIG.contains(&format!("  {key} ")) && CONFIG.contains(var), "{key} is missing from `food config --help`");
+        }
         assert_eq!(requested(&args(&["help", "photo"])), Some(Ok(LOG.to_string())));
         let nutrients = requested(&args(&["help", "nutrients"])).unwrap().unwrap();
         for n in nutrients::ALL {

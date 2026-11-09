@@ -1,6 +1,8 @@
-//! The schema, the encryption key, tokens, the version counter and the read-only query path. On
-//! crabcake the file is SQLCipher, keyed from a TPM-sealed systemd credential.
+//! The schema, the encryption key, tokens, the version counter and the read-only query path. The
+//! file is SQLCipher, keyed from a key file or a systemd credential, or plain SQLite when the
+//! config says `encryption = none`.
 
+use crate::config::{Config, Encryption};
 use rusqlite::{params, Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -40,7 +42,7 @@ CREATE TABLE IF NOT EXISTS entries (
     updated_at INTEGER NOT NULL,
     deleted    INTEGER NOT NULL DEFAULT 0,
     data       TEXT NOT NULL,
-    day        TEXT,                     -- America/Chicago
+    day        TEXT,                     -- the local day, in the configured time zone
     meal       TEXT,
     food_id    TEXT,
     logged_at  INTEGER
@@ -104,23 +106,86 @@ CREATE TABLE IF NOT EXISTS tokens (
 pub const SYNCED: &[&str] = &["foods", "entries", "goals", "health_days"];
 
 pub fn path() -> PathBuf {
-    std::env::var_os("FOOD_DB").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/mnt/ssd/personal-health/food/food.db"))
+    crate::config::get().database.clone()
 }
 
-/// The 256-bit key as 64 hex digits: systemd's `food-key` credential, or FOOD_KEY_FILE. None means
-/// a plaintext database (tests only).
-pub fn key() -> Result<Option<String>, String> {
-    let file = match (std::env::var_os("CREDENTIALS_DIRECTORY"), std::env::var_os("FOOD_KEY_FILE")) {
-        (Some(dir), _) if Path::new(&dir).join("food-key").exists() => Path::new(&dir).join("food-key"),
-        (_, Some(file)) => PathBuf::from(file),
-        _ => return Ok(None),
+/// Where the database key comes from.
+#[derive(Debug, PartialEq)]
+pub enum KeySource {
+    Credential(PathBuf),
+    File(PathBuf),
+    Plain,
+}
+
+impl KeySource {
+    pub fn describe(&self) -> String {
+        match self {
+            KeySource::Credential(path) => format!("SQLCipher, key from the systemd credential {}", path.display()),
+            KeySource::File(path) => format!("SQLCipher, key file {}", path.display()),
+            KeySource::Plain => "plain SQLite (encryption = none)".to_string(),
+        }
+    }
+}
+
+/// Decides the key source from the config. `auto` takes the systemd credential when the service
+/// has one, else the key file when it exists; FOOD_ALLOW_PLAINTEXT allows no key at all.
+pub fn key_source(config: &Config, credentials_dir: Option<&Path>) -> Result<KeySource, String> {
+    let credential = credentials_dir.map(|dir| dir.join(&config.credential));
+    match config.encryption {
+        Encryption::None => Ok(KeySource::Plain),
+        Encryption::Credential => match credential {
+            Some(path) if path.exists() => Ok(KeySource::Credential(path)),
+            _ => Err(format!("encryption = systemd-credential, but there's no {:?} credential (LoadCredential= or \
+                              LoadCredentialEncrypted= in the unit)", config.credential)),
+        },
+        Encryption::KeyFile if config.key_file.exists() => Ok(KeySource::File(config.key_file.clone())),
+        Encryption::KeyFile => Err(format!("no key file at {}: run `food init`, or set key_file", config.key_file.display())),
+        Encryption::Auto => {
+            if let Some(path) = credential.filter(|p| p.exists()) {
+                Ok(KeySource::Credential(path))
+            } else if config.key_file.exists() {
+                Ok(KeySource::File(config.key_file.clone()))
+            } else if std::env::var_os("FOOD_ALLOW_PLAINTEXT").is_some() {
+                Ok(KeySource::Plain)
+            } else {
+                Err(format!("no database key: run `food init` (which makes {}), or set encryption = none for plain SQLite",
+                            config.key_file.display()))
+            }
+        }
+    }
+}
+
+/// The key source for this process.
+pub fn source() -> Result<KeySource, String> {
+    let dir = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    key_source(crate::config::get(), dir.as_deref())
+}
+
+/// Reads a key: 64 hex digits. A key file must be private to its owner.
+pub fn read_key(source: &KeySource) -> Result<Option<String>, String> {
+    let path = match source {
+        KeySource::Plain => return Ok(None),
+        KeySource::Credential(path) => path,
+        KeySource::File(path) => {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path).map_err(|e| format!("can't read the key file {}: {e}", path.display()))?.permissions().mode();
+            if mode & 0o077 != 0 {
+                return Err(format!("the key file {} can be read by other users (mode {:o}); run chmod 600 on it", path.display(), mode & 0o777));
+            }
+            path
+        }
     };
-    let text = std::fs::read_to_string(&file).map_err(|e| format!("can't read the database key: {e}"))?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("can't read the database key {}: {e}", path.display()))?;
     let key = text.trim().to_ascii_lowercase();
     if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("the database key must be 64 hex digits".to_string());
+        return Err(format!("the database key in {} must be 64 hex digits", path.display()));
     }
     Ok(Some(key))
+}
+
+/// The 256-bit key as 64 hex digits, or None for a plain database.
+pub fn key() -> Result<Option<String>, String> {
+    read_key(&source()?)
 }
 
 pub fn open_with(path: &Path, key: Option<&str>, read_only: bool) -> Result<Connection, String> {
@@ -138,16 +203,15 @@ pub fn open_with(path: &Path, key: Option<&str>, read_only: bool) -> Result<Conn
         db.execute_batch(&format!("PRAGMA key = \"x'{key}'\";")).map_err(|e| e.to_string())?;
     }
     db.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))
-        .map_err(|_| "can't read the database: wrong key, or not a food database".to_string())?;
+        .map_err(|_| match key {
+            Some(_) => format!("can't read {}: wrong key, a plain (unencrypted) database, or not a food database", path.display()),
+            None => format!("can't read {}: it looks encrypted (or isn't a food database); set the key, or encryption", path.display()),
+        })?;
     db.busy_timeout(Duration::from_secs(30)).map_err(|e| e.to_string())?;
     if !read_only {
         db.execute_batch(SCHEMA).map_err(|e| format!("schema: {e}"))?;
     }
     Ok(db)
-}
-
-pub fn open() -> Result<Connection, String> {
-    open_with(&path(), key()?.as_deref(), false)
 }
 
 pub fn open_read_only() -> Result<Connection, String> {
@@ -352,6 +416,63 @@ mod tests {
         let reopened = open_with(&path, Some(KEY), true).unwrap();
         assert_eq!(run_query(&reopened, "SELECT value FROM meta WHERE key = 'k'").unwrap().0[0]["value"], "secret value");
         assert!(run_query(&reopened, "DELETE FROM meta").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("food-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn config(dir: &Path, text: &str) -> Config {
+        let text = format!("data_dir = {}\n{text}", dir.display());
+        Config::resolve(Some((dir.join("config.toml"), text)), &|_| None).unwrap()
+    }
+
+    #[test]
+    fn key_files_must_be_private_and_open_the_database() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("keyfile");
+        let c = config(&dir, "encryption = keyfile");
+        assert!(key_source(&c, None).unwrap_err().contains("food init"));
+        crate::config::write_private(&c.key_file, &format!("{KEY}\n")).unwrap();
+        let source = key_source(&c, None).unwrap();
+        assert_eq!(source, KeySource::File(dir.join("food.key")));
+        let key = read_key(&source).unwrap();
+        assert_eq!(key.as_deref(), Some(KEY));
+        let db = open_with(&c.database, key.as_deref(), false).unwrap();
+        meta_set(&db, "k", "v").unwrap();
+        drop(db);
+        assert!(!std::fs::read(&c.database).unwrap().starts_with(b"SQLite format 3"));
+        let error = open_with(&c.database, None, true).unwrap_err();
+        assert!(error.contains("looks encrypted"), "{error}");
+        std::fs::set_permissions(&c.key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_key(&source).unwrap_err().contains("chmod 600"));
+        // auto picks the key file when it's there, and a systemd credential before it.
+        let auto = config(&dir, "");
+        assert_eq!(key_source(&auto, None).unwrap(), KeySource::File(dir.join("food.key")));
+        let creds = dir.join("creds");
+        std::fs::create_dir_all(&creds).unwrap();
+        std::fs::write(creds.join("food-key"), KEY).unwrap();
+        assert_eq!(key_source(&auto, Some(&creds)).unwrap(), KeySource::Credential(creds.join("food-key")));
+        let named = config(&dir, "encryption = systemd-credential\ncredential = other-key");
+        assert!(key_source(&named, Some(&creds)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_mode_writes_ordinary_sqlite() {
+        let dir = temp("plain");
+        let c = config(&dir, "encryption = none");
+        assert_eq!(key_source(&c, None).unwrap(), KeySource::Plain);
+        let db = open_with(&c.database, read_key(&KeySource::Plain).unwrap().as_deref(), false).unwrap();
+        meta_set(&db, "k", "plain value").unwrap();
+        drop(db);
+        assert!(std::fs::read(&c.database).unwrap().starts_with(b"SQLite format 3"));
+        // A key can't open a plain database: no silent mix-ups.
+        assert!(open_with(&c.database, Some(KEY), true).unwrap_err().contains("wrong key"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
