@@ -1,5 +1,7 @@
-// Plate: the app entry point, crash breadcrumbs and Gala reporting, the Apple Health sync's launch path
-// (Sources/HealthSync), and the debug launch arguments used for demo mode and screenshots.
+// Plate: the app entry point, crash breadcrumbs and Gala reporting, the Apple Health launch path (HealthSync
+// to a separate health server in builds with HealthSecrets.swift, otherwise HealthDaysPush to the food
+// server), setup links (plate://setup?url=...&token=...), and the debug launch arguments used for demo
+// mode and screenshots.
 //
 //   -PlateDemo YES            seed the demo fixture and disable networking
 //   -PlateScreen <name>       open a screen at launch: add, quickadd, create, food, scanner, entry,
@@ -7,12 +9,14 @@
 //   -PlateQuery <text>        prefill the Add sheet search
 //   -PlateFood <id>           the food -PlateScreen food opens (e.g. demo-yogurt)
 //   -PlateAmountUnit <unit>   Food detail starts in: ounces, grams or portion0, portion1, …
-//   -PlateClock HH:mm         pretend it's this time today in America/Chicago
+//   -PlateClock HH:mm         pretend it's this time today (in the server's zone)
 //   -PlateUnits us|metric     save that unit system (Settings → Units) before the first screen draws
 //   -PlateDaysAgo <n>         select the day n days before today in Today
 //   -PlateScrollTo <section>  scroll Today to breakfast, lunch, dinner, snack, water, nutrients or health
 //   -PlateConnection <state>  force the sync pill: offline, syncing, auth
 //   -PlateState loading       show the first-launch placeholder
+//   -PlateOnboarding <url|link> prefill onboarding (a build without Secrets.swift); -PlateOnboardingScroll form,
+//                             -PlateOnboardingConnect YES (tap Connect), -PlateOnboardingHealth skip (no Health step)
 //   -PlateToast YES           show a sample undo toast
 //   -PlateNoFocus YES         don't focus the Add sheet's search field
 //   -heroShowsEaten YES       start the hero in "eaten" mode
@@ -73,10 +77,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 application.endBackgroundTask(id)
             }
         }
+        guard BuildFeatures.healthServer else {
+            // No health server: daily totals go to the food server, if Health access was allowed.
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1))
+                await HealthDaysPush.shared.pushIfDue()
+            }
+            return true
+        }
         // The health sync's launch path, unchanged from the Personal Health app. Background delivery only
         // wakes the app for observers registered during launch.
         Task { @MainActor in
-            // Send the previous run's last steps to crabcake first, and wait for it, so a run that
+            // Send the previous run's last steps to the health server first, and wait for it, so a run that
             // gets killed still leaves a report behind. Then start the Health work.
             if let previous, !previous.isEmpty {
                 let tail = previous.split(separator: "\n").suffix(60).joined(separator: "\n")
@@ -108,6 +120,9 @@ struct PlateApp: App {
                 .modifier(UnitsProvider())
                 .tint(Palette.accentInk)
                 .task { DebugLaunch.apply() }
+                .onOpenURL { url in
+                    if let link = SetupLink.parse(url.absoluteString) { Router.shared.setupLink = link }
+                }
         }
     }
 }

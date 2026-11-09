@@ -4,7 +4,7 @@
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>Plate</string>
-  <key>CFBundleIdentifier</key><string>app.marginallybetter.personalhealth</string>
+  <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Plate</string>
   <key>CFBundleDisplayName</key><string>Plate</string>
@@ -19,11 +19,15 @@
   <key>UILaunchScreen</key><dict/>
   <key>UIApplicationSupportsIndirectInputEvents</key><true/>
   <key>ITSAppUsesNonExemptEncryption</key><false/>
-  <key>NSHealthShareUsageDescription</key><string>Plate reads your Health data and sends it to your own server, crabcake, over Tailscale. Nothing goes anywhere else.</string>
+  <key>NSHealthShareUsageDescription</key><string>Plate reads your Health data and sends it only to your own server, so your goals adapt to you. Nothing goes anywhere else.</string>
   <key>NSHealthUpdateUsageDescription</key><string>Plate never writes to Health.</string>
   <key>NSHealthClinicalHealthRecordsShareUsageDescription</key><string>Plate doesn't read clinical records.</string>
   <key>UIBackgroundModes</key><array><string>fetch</string></array>
-  <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>app.marginallybetter.personalhealth.reminders</string></array>
-  <key>NSCameraUsageDescription</key><string>Plate uses the camera to read barcodes on food packages, so you can log them in one tap.</string>
+  <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>$(PRODUCT_BUNDLE_IDENTIFIER).reminders</string></array>
+  <key>CFBundleURLTypes</key><array><dict>
+    <key>CFBundleURLName</key><string>Plate setup link</string>
+    <key>CFBundleURLSchemes</key><array><string>plate</string></array>
+  </dict></array>
+  <key>NSCameraUsageDescription</key><string>Plate uses the camera to read barcodes on food packages, so you can log them in one tap, and to scan your server's setup code.</string>
 </dict>
 </plist>

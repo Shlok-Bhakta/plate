@@ -8,7 +8,7 @@ import Foundation
 struct ReminderSettings: Equatable, Sendable {
     struct Slot: Equatable, Sendable {
         var on: Bool
-        /// Minutes after midnight, Chicago wall-clock time.
+        /// Minutes after midnight, wall-clock time in the server's zone (Days.zone).
         var minutes: Int
     }
 
@@ -82,7 +82,7 @@ struct PlannedReminder: Equatable, Sendable {
     }
 
     var kind: Kind
-    /// The day it's about (a Chicago day key).
+    /// The day it's about (a day key).
     var day: String
     var fireAt: Date
     var title: String
@@ -115,7 +115,7 @@ enum ReminderPlan {
         return (day, .meal(meal))
     }
 
-    /// The moment `minutes` after midnight on `day`, Chicago time (a skipped DST hour moves forward).
+    /// The moment `minutes` after midnight on `day`, in Days.zone (a skipped DST hour moves forward).
     static func fireDate(day: String, minutes: Int) -> Date {
         let start = Days.calendar.startOfDay(for: Days.date(day))
         let m = min(max(minutes, 0), 1439)

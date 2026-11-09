@@ -158,7 +158,7 @@ enum EntrySource: String, Sendable { case app, agent, barcode }
 
 struct Entry: Codable, Hashable, Identifiable, Sendable {
     var id: String
-    /// Local day in America/Chicago, "2026-11-08".
+    /// Local day in the server's time zone, "2026-11-08".
     var day: String
     var meal: Meal
     var loggedAt: Int

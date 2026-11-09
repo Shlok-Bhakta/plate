@@ -1,17 +1,19 @@
 """The health sync's persisted state must stay byte-for-byte what the Personal Health app used.
 
-Plate took over the app.marginallybetter.personalhealth bundle id, so the phone keeps that app's
-UserDefaults and container. If any of these names or formats change, the next sync starts from no
-anchors and re-uploads the whole Health history (about 3.1M samples). Run by ios-test.sh from app/.
+A build with HealthSecrets.swift can take over the Personal Health app's bundle id (set as PLATE_BUNDLE_ID
+in local.env), so the phone keeps that app's UserDefaults and container. If any of these names or formats
+change, the next sync starts from no anchors and re-uploads the whole Health history (millions of samples).
+Run by ios-test.sh from app/ as: health_state_test.py <built Info.plist>, with PLATE_BUNDLE_ID set.
 """
+import os
 import plistlib
 import re
 import sys
 from pathlib import Path
 
-# Found in crabcake:~/Projects/personal-health/app (Sync.swift, Breadcrumbs.swift, GalaReporter.swift)
+# Found in the Personal Health app's sources (Sync.swift, Breadcrumbs.swift, GalaReporter.swift)
 # at build 11, the last standalone delivery.
-BUNDLE_ID = "app.marginallybetter.personalhealth"
+BUNDLE_ID = os.environ["PLATE_BUNDLE_ID"]  # the configured id; the built plist must carry it
 USER_DEFAULTS_KEYS = {"sent", "lastSync", "requested", "lastDailySync"}  # Int, Date, Bool, Date
 ANCHOR_PREFIX = "anchor."  # + HKSampleType.identifier: NSKeyedArchiver data of an HKQueryAnchor
 ANCHOR_WRITE = "NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true)"
@@ -28,7 +30,7 @@ def check(condition, message):
         failures.append(message)
 
 
-info = plistlib.loads(Path("Info.plist").read_bytes())
+info = plistlib.loads(Path(sys.argv[1]).read_bytes())
 check(info["CFBundleIdentifier"] == BUNDLE_ID, f"bundle id is {info['CFBundleIdentifier']}")
 
 keys = set(re.findall(r'forKey:\s*"([^"]*)"', sync))

@@ -3,6 +3,7 @@
 // Handles unsupported devices (and the simulator) with manual entry, and a denied camera.
 import AVFoundation
 import SwiftUI
+import Vision
 import VisionKit
 
 struct DataScannerView: UIViewControllerRepresentable {
@@ -10,10 +11,12 @@ struct DataScannerView: UIViewControllerRepresentable {
     var torch: Bool
     var onCode: (String, CGRect) -> Void
     var onBounds: (CGRect?) -> Void
+    /// Food packages by default; onboarding's setup link scanner reads QR codes.
+    var symbologies: [VNBarcodeSymbology] = [.ean13, .ean8, .upce, .code128]
 
     func makeUIViewController(context: Context) -> DataScannerViewController {
         let vc = DataScannerViewController(
-            recognizedDataTypes: [.barcode(symbologies: [.ean13, .ean8, .upce, .code128])],
+            recognizedDataTypes: [.barcode(symbologies: symbologies)],
             qualityLevel: .balanced, recognizesMultipleItems: false, isHighFrameRateTrackingEnabled: true,
             isPinchToZoomEnabled: true, isGuidanceEnabled: false, isHighlightingEnabled: false)
         vc.delegate = context.coordinator

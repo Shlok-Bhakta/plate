@@ -115,9 +115,9 @@ struct APIClient: Sendable {
     func ping() async throws -> Ping { try await send(request("v1/ping"), as: Ping.self) }
 
     /// Rows past `since`. With `wait > 0` the server holds the request up to 25 s until something changes.
-    func sync(since: Int, wait: Int) async throws -> SyncPayload {
+    func sync(since: Int, wait: Int, timeout: TimeInterval? = nil) async throws -> SyncPayload {
         let q = [URLQueryItem(name: "since", value: String(since)), URLQueryItem(name: "wait", value: String(wait))]
-        return try await send(request("v1/sync", query: q, timeout: TimeInterval(wait) + 15), as: SyncPayload.self)
+        return try await send(request("v1/sync", query: q, timeout: timeout ?? TimeInterval(wait) + 15), as: SyncPayload.self)
     }
 
     func mutations(_ list: [Mutation]) async throws -> MutationsResult {
@@ -136,6 +136,27 @@ struct APIClient: Sendable {
         struct R: Decodable { var food: Food }
         do { return try await send(request("v1/barcode/\(code)", timeout: 12), as: R.self).food }
         catch APIError.notFound { return nil }
+    }
+
+    /// GET /v1/meta: only the server's time zone is used (the nutrient catalog is built in).
+    struct Meta: Decodable { var timezone: String? }
+
+    func meta() async throws -> Meta { try await send(request("v1/meta", timeout: 10), as: Meta.self) }
+
+    /// POST /v1/health_days (SPEC "Server notes"): Apple Health daily totals, when there's no health server.
+    struct HealthDaysResult: Decodable, Sendable {
+        var written: Int
+        var skipped: Int
+        init(from decoder: Decoder) throws {
+            let r = try RowReader(decoder)
+            written = r.int("days_written") ?? 0
+            skipped = r.int("days_skipped") ?? 0
+        }
+    }
+
+    func healthDays(_ body: [String: Any]) async throws -> HealthDaysResult {
+        let data = try JSONSerialization.data(withJSONObject: body)
+        return try await send(request("v1/health_days", method: "POST", body: data, timeout: 30), as: HealthDaysResult.self)
     }
 
     func suggest(meal: Meal, day: String) async throws -> Suggestions {

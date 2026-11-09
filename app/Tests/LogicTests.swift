@@ -1,6 +1,7 @@
 // Logic tests for the pure Core sources (compiled with Sources/Core/*.swift as main.swift by ios-test.sh):
 // serving scaling, nutrient sums, last-writer-wins merging of sync payloads, outbox persistence,
-// lenient decoding, day keys, display units and the demo fixture.
+// lenient decoding, day keys and the server's time zone, display units, server setup links, the Apple Health
+// daily totals and the demo fixture.
 import Foundation
 
 var failures = 0
@@ -10,6 +11,13 @@ func check(_ condition: @autoclosure () -> Bool, _ message: String, line: Int = 
     if !condition() { failures += 1; print("FAIL line \(line): \(message)") }
 }
 func near(_ a: Double?, _ b: Double, _ eps: Double = 0.001) -> Bool { a.map { abs($0 - b) < eps } ?? false }
+
+// Day keys follow the server's zone (GET /v1/meta). The fixtures below use a zone with US DST dates, so the
+// DST checks mean something wherever the tests run.
+check(Days.initialZone(nil).identifier == TimeZone.current.identifier, "before the first sync: the phone's zone")
+check(Days.initialZone("Not/AZone").identifier == TimeZone.current.identifier, "an unknown cached zone falls back to the phone's")
+check(Days.initialZone("Asia/Tokyo").identifier == "Asia/Tokyo", "the cached server zone")
+Days.setZone(TimeZone(identifier: "America/Chicago")!)
 
 // MARK: Serving scaling
 
@@ -365,8 +373,8 @@ check(NutritionMath.percent(1e300, of: 1) == .max, "a huge percent clamps")
 
 // MARK: Days and formatting
 
-let noonChicago = Days.date("2026-11-08")
-check(Days.key(noonChicago) == "2026-11-08", "day key round trip")
+let noonFixture = Days.date("2026-11-08")
+check(Days.key(noonFixture) == "2026-11-08", "day key round trip")
 check(Days.add(1, to: "2026-11-01") == "2026-11-02" && Days.add(-1, to: "2026-03-08") == "2026-03-07", "day arithmetic across DST")
 check(Days.weekStart("2026-11-08") == "2026-11-02", "weeks start Monday")
 let lateMar7 = Days.calendar.date(from: DateComponents(year: 2026, month: 3, day: 7, hour: 23, minute: 30))!
@@ -379,7 +387,7 @@ check(Days.key(movedDate) == "2026-03-08" && movedParts.hour == 23 && movedParts
 check(Days.key(Date(timeIntervalSince1970: Double(Days.moving(loggedAt: movedMs, to: "2026-11-01")) / 1000)) == "2026-11-01"
       && Days.moving(loggedAt: 0, to: "2026-03-08") == 0, "moving across the fall change; unknown stays unknown")
 check(Days.title("2026-11-07", today: "2026-11-08") == "Yesterday" && Days.title("2026-11-06", today: "2026-11-08") == "Fri, Nov 6", "titles")
-func at(_ h: Int, _ m: Int) -> Date { Days.calendar.date(bySettingHour: h, minute: m, second: 0, of: noonChicago)! }
+func at(_ h: Int, _ m: Int) -> Date { Days.calendar.date(bySettingHour: h, minute: m, second: 0, of: noonFixture)! }
 check(Days.meal(at: at(10, 29)) == .breakfast && Days.meal(at: at(10, 30)) == .lunch && Days.meal(at: at(14, 59)) == .lunch
       && Days.meal(at: at(20, 59)) == .dinner && Days.meal(at: at(21, 0)) == .snack, "meal from time of day")
 check(Fmt.trim(1.5) == "1.5" && Fmt.trim(2) == "2" && Fmt.servings(1.5) == "1½", "trim and fractions")
@@ -608,7 +616,7 @@ check(rIDs(rPlan([], at: rAt(rDay, 9, 0))) == ["2026-11-09.breakfast", "2026-11-
       "nothing logged at 9:00: today's three and tomorrow's three, in time order")
 let rLunchAt = rPlan([], at: rAt(rDay, 9, 0))[1].fireAt
 check(Days.key(rLunchAt) == rDay && Days.calendar.dateComponents([.hour, .minute], from: rLunchAt) == DateComponents(hour: 14, minute: 30),
-      "lunch fires at 14:30 Chicago time")
+      "lunch fires at 14:30 in the server's zone")
 check(rIDs(rPlan([rEntry(rDay, .lunch, source: "agent")], at: rAt(rDay, 12, 0))) == ["2026-11-09.dinner", "2026-11-10.breakfast",
                                                                                    "2026-11-10.lunch", "2026-11-10.dinner"],
       "at noon: breakfast's time has passed, lunch the agent already logged is skipped")
@@ -690,6 +698,68 @@ for (k, v) in rCustom.stored { rStored[k] = v }
 check(ReminderSettings.load { rStored[$0] } == rCustom && rStored.keys.allSatisfy { $0.hasPrefix("reminders.") }, "settings round trip under reminders.*")
 check(ReminderSettings.load { _ in nil } == ReminderSettings()
       && ReminderSettings.load { $0 == "reminders.lunch.time" ? 5000 : nil }.lunch.minutes == 870, "missing or bad values keep defaults")
+
+// MARK: Server time zone
+
+let zoneDefaults = UserDefaults(suiteName: "plate-logic-tests-\(getpid())")!
+let evening = Days.calendar.date(from: DateComponents(year: 2026, month: 11, day: 8, hour: 21, minute: 0))!  // 9 PM Chicago
+check(Days.key(evening) == "2026-11-08" && Days.meal(at: evening) == .snack, "fixture zone: Sunday evening")
+check(Days.useServerZone("Asia/Tokyo", defaults: zoneDefaults) && Days.zone.identifier == "Asia/Tokyo"
+      && zoneDefaults.string(forKey: Days.zoneKey) == "Asia/Tokyo", "the server's zone is applied and cached")
+check(Days.key(evening) == "2026-11-09" && Days.meal(at: evening) == .lunch && Days.weekStart("2026-11-09") == "2026-11-09",
+      "the same moment is Monday noon in Tokyo: the day key and meal match the server's")
+check(!Days.useServerZone("Asia/Tokyo", defaults: zoneDefaults), "the same zone again changes nothing")
+check(!Days.useServerZone("Mars/Olympus", defaults: zoneDefaults) && !Days.useServerZone(nil, defaults: zoneDefaults)
+      && Days.zone.identifier == "Asia/Tokyo", "an unknown or missing zone keeps the current one")
+check(Days.date("2026-11-09").timeIntervalSince(Days.calendar.startOfDay(for: Days.date("2026-11-09"))) == 12 * 3600, "noon in the new zone")
+Days.forgetServerZone(defaults: zoneDefaults)
+check(Days.zone.identifier == TimeZone.current.identifier && zoneDefaults.string(forKey: Days.zoneKey) == nil, "signed out: the phone's zone")
+zoneDefaults.removePersistentDomain(forName: "plate-logic-tests-\(getpid())")
+Days.setZone(TimeZone(identifier: "America/Chicago")!)
+
+// MARK: Server setup
+
+func normalized(_ s: String) -> String? { if case .success(let u) = ServerAddress.normalize(s) { return u } else { return nil } }
+check(normalized("plate.example.com") == "https://plate.example.com", "https is added")
+check(normalized("  https://box.tail1234.ts.net:8445/ ") == "https://box.tail1234.ts.net:8445", "spaces and a trailing slash go")
+check(normalized("https://example.com/plate/v1/?x=1#y") == "https://example.com/plate", "a /v1 suffix, query and fragment go")
+check(ServerAddress.normalize("http://plate.example.com") == .failure(.insecure), "plain http is refused")
+check(ServerAddress.normalize("") == .failure(.empty) && ServerAddress.normalize("ftp://x") == .failure(.invalid)
+      && ServerAddress.normalize("https://") == .failure(.invalid) && ServerAddress.normalize("not a host") == .failure(.invalid), "bad URLs")
+check(ServerAddress.label("https://box.tail1234.ts.net:8445") == "box.tail1234.ts.net:8445"
+      && ServerAddress.label("https://example.com/plate") == "example.com/plate", "labels")
+let link = SetupLink.make(url: "https://box.tail1234.ts.net:8445", token: "abc+/=123")
+check(link.hasPrefix("plate://setup?url=https%3A%2F%2Fbox.tail1234.ts.net%3A8445&token="), "setup link: \(link)")
+check(SetupLink.parse(link) == SetupLink(url: "https://box.tail1234.ts.net:8445", token: "abc+/=123"), "setup link round trip")
+check(SetupLink.parse("  plate://setup?url=plate.example.com/&token=t0k \n") == SetupLink(url: "https://plate.example.com", token: "t0k"),
+      "pasted link with whitespace; the url is normalized")
+check(SetupLink.parse("plate://setup?url=https://plate.example.com&token=t") == SetupLink(url: "https://plate.example.com", token: "t"),
+      "an unencoded url still reads")
+check(SetupLink.parse("plate://setup?url=http://plate.example.com&token=t") == nil && SetupLink.parse("plate://setup?url=https://x.com") == nil
+      && SetupLink.parse("plate://other?url=https://x.com&token=t") == nil && SetupLink.parse("https://x.com/setup?url=https://x.com&token=t") == nil
+      && SetupLink.parse("plate://setup?url=https://x.com&token=") == nil, "insecure, incomplete or foreign links are refused")
+
+// MARK: Apple Health daily totals
+
+check(HealthDaysPlan.startDay(lastSent: nil, today: "2026-11-08") == "2026-10-10", "first run: the last 30 days, today included")
+check(HealthDaysPlan.startDay(lastSent: "2026-11-07", today: "2026-11-08") == "2026-11-05", "then from two days before the last day sent")
+check(HealthDaysPlan.startDay(lastSent: "2026-01-01", today: "2026-11-08") == "2026-10-10", "never more than 30 days back")
+check(HealthDaysPlan.startDay(lastSent: "2026-12-01", today: "2026-11-08") == "2026-11-06", "a last day in the future counts as today")
+let hBody = HealthDaysPlan.body(days: [
+    HealthDayTotals(day: "2026-11-08", weightKg: 80.456, activeKcal: 512.34, basalKcal: 1702.06, steps: 9012.6, exerciseMin: 31.04),
+    HealthDayTotals(day: "2026-11-06"),
+    HealthDayTotals(day: "2026-11-07", steps: 4000),
+], profile: HealthProfileFacts(dob: "1990-04-01", sex: nil, heightCm: 180.34))
+let hDays = hBody["days"] as! [[String: Any]]
+check(hDays.map { $0["day"] as! String } == ["2026-11-07", "2026-11-08"], "empty days are left out, the rest in order")
+check(hDays[1]["weight_kg"] as? Double == 80.46 && hDays[1]["active_kcal"] as? Double == 512.3 && hDays[1]["steps"] as? Double == 9013
+      && hDays[1]["exercise_min"] as? Double == 31, "rounded values")
+check(hDays[0]["weight_kg"] is NSNull && hDays[0]["steps"] as? Double == 4000, "unknown is null within a day")
+let hProfile = hBody["profile"] as! [String: Any]
+check(hProfile["dob"] as? String == "1990-04-01" && hProfile["height_cm"] as? Double == 180.3 && hProfile["sex"] == nil,
+      "only known profile facts are sent (null would clear the server's)")
+check(HealthDaysPlan.body(days: [], profile: HealthProfileFacts())["profile"] == nil, "no profile when nothing is known")
+check((try? JSONSerialization.data(withJSONObject: hBody)) != nil, "the body is valid JSON")
 
 // MARK: Demo fixture
 

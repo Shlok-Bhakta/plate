@@ -14,8 +14,9 @@ import UserNotifications
 final class Reminders {
     static let shared = Reminders()
 
-    /// The background refresh task's identifier (Info.plist BGTaskSchedulerPermittedIdentifiers).
-    nonisolated static let refreshTaskID = "app.marginallybetter.personalhealth.reminders"
+    /// The background refresh task's identifier: the bundle id + ".reminders", as Info.plist's
+    /// BGTaskSchedulerPermittedIdentifiers ("$(PRODUCT_BUNDLE_IDENTIFIER).reminders") says.
+    nonisolated static let refreshTaskID = (Bundle.main.bundleIdentifier ?? "plate") + ".reminders"
     nonisolated static let mealCategory = "plate.meal"
     nonisolated static let mealAgainCategory = "plate.meal.again"
     nonisolated static let summaryCategory = "plate.summary"
@@ -97,12 +98,14 @@ final class Reminders {
     }
 
     /// A BGAppRefreshTask, or a HealthKit background wake that launched the app: one food sync so the
-    /// agent's logs count, then reschedule from the fresh log.
+    /// agent's logs count, then reschedule from the fresh log. Without a separate health server, the
+    /// Apple Health daily totals go to the food server too (HealthDaysPush; a no-op in builds with one).
     func backgroundRefresh() async {
         guard schedules else { return }
         Breadcrumbs.drop("reminders: background refresh")
         await store.syncNow()
         await apply()
+        await HealthDaysPush.shared.pushIfDue()
         submitBackgroundRefresh()
     }
 
@@ -113,7 +116,8 @@ final class Reminders {
         Task {
             await refreshAuthorization()
             await apply()
-            if authorization == .notDetermined && !UserDefaults.standard.bool(forKey: Key.introShown)
+            // Not over onboarding: the intro waits until a server is connected.
+            if authorization == .notDetermined && !UserDefaults.standard.bool(forKey: Key.introShown) && !store.needsServer
                 && (!store.isDemo || UserDefaults.standard.bool(forKey: "PlateRemindersIntro")) {
                 try? await Task.sleep(for: .seconds(1.2))
                 showIntro = true
@@ -212,10 +216,10 @@ final class Reminders {
             content.sound = .default
             content.categoryIdentifier = r.sameAsYesterday ? Self.mealAgainCategory : Self.mealCategory
         } else {
-            // A banner without a sound: he asked for it, but it's information, not a nudge.
+            // A banner without a sound: it was asked for, but it's information, not a nudge.
             content.categoryIdentifier = Self.summaryCategory
         }
-        // The device's calendar, so the trigger fires at the Chicago moment the plan chose.
+        // The device's calendar, so the trigger fires at the moment the plan chose (in the server's zone).
         let parts = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: r.fireAt)
         return UNNotificationRequest(identifier: id ?? r.id, content: content,
                                      trigger: trigger ?? UNCalendarNotificationTrigger(dateMatching: parts, repeats: false))

@@ -1,4 +1,5 @@
-// Reads every Health type with anchored queries and posts new samples to crabcake. An anchor only moves
+// Reads every Health type with anchored queries and posts new samples to the health server (HealthSecrets).
+// Only builds with HealthSecrets.swift run it (BuildFeatures.healthServer). An anchor only moves
 // forward after the server answers 200, so nothing is skipped when the phone is locked or offline.
 import Foundation
 import HealthKit
@@ -449,7 +450,7 @@ final class HealthSync: ObservableObject {
     private func notifyDone() async {
         let content = UNMutableNotificationContent()
         content.title = "Health sync done"
-        content.body = "Sent \(runSent.formatted()) samples to crabcake. Everything is up to date."
+        content.body = "Sent \(runSent.formatted()) samples to your health server. Everything is up to date."
         content.sound = .default
         let request = UNNotificationRequest(identifier: "sync-done", content: content, trigger: nil)
         try? await UNUserNotificationCenter.current().add(request)

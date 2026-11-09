@@ -1,4 +1,5 @@
-// DESIGN 4.10 Settings, pushed from the gear in Today: the server and sync status card, Apple Health
+// DESIGN 4.10 Settings, pushed from the gear in Today: the server and sync status card (with Change server
+// and Sign out), Apple Health
 // (Settings/HealthSection.swift), App Icon (Settings/AppIconSection.swift), Units, Reminders
 // (Settings/RemindersSection.swift), Goals (mode,
 // plan, kcal and macro targets with auto/override badges and inline editors, water, micronutrients,
@@ -28,7 +29,7 @@ struct SettingsView: View {
                     BasisSection(goals: g).id("basis")
                 } else {
                     Section("Goals") {
-                        Text("Your goals arrive with the first sync from crabcake.").foregroundStyle(.secondary)
+                        Text("Your goals arrive with the first sync from your server.").foregroundStyle(.secondary)
                     }
                 }
                 AboutSection().id("about")
@@ -178,12 +179,10 @@ struct NavRow: View {
 private struct ServerSection: View {
     @Environment(Store.self) private var store
     @State private var syncing = false
+    @State private var changing = false
+    @State private var confirmSignOut = false
 
-    private var host: String {
-        if !store.isDemo { return store.serverLabel }
-        guard let url = URL(string: Secrets.serverURL), let h = url.host else { return Secrets.serverURL }
-        return url.port.map { "\(h):\($0)" } ?? h
-    }
+    private var host: String { store.serverLabel }
 
     var body: some View {
         Section {
@@ -228,9 +227,45 @@ private struct ServerSection: View {
                 .foregroundStyle(Palette.accentInk)
             }
             .disabled(syncing)
+            Button { changing = true } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "server.rack")
+                    Text("Change server")
+                }
+                .fontWeight(.medium)
+                .foregroundStyle(Palette.accentInk)
+            }
+            Button(role: .destructive) { confirmSignOut = true } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "rectangle.portrait.and.arrow.right")
+                    Text("Sign out")
+                }
+                .fontWeight(.medium)
+                .foregroundStyle(Palette.overInk)
+            }
         } header: {
             Text("Server")
+        } footer: {
+            Text("Your log lives on your server. Signing out removes the token and this phone's copy; the log stays on the server.")
         }
+        .sheet(isPresented: $changing) {
+            NavigationStack { ServerConnectView(mode: .change) }
+        }
+        .confirmationDialog("Sign out of \(host)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+            Button("Sign out", role: .destructive) {
+                store.signOut()
+                Haptics.light()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(signOutMessage)
+        }
+    }
+
+    private var signOutMessage: String {
+        let pending = store.pendingCount
+        let lost = pending == 0 ? "" : " \(pending) change\(pending == 1 ? " that hasn't" : "s that haven't") synced will be lost."
+        return "This removes the token and this phone's copy of your log.\(lost) Everything on the server stays."
     }
 
     private var isSyncingState: Bool {
@@ -251,9 +286,9 @@ private struct ServerSection: View {
     private var detail: String {
         switch store.connection {
         case .synced: "Live: the agent's logs appear here within a second."
-        case .syncing(let n): n > 0 ? "Sending \(n) change\(n == 1 ? "" : "s") to crabcake." : "Catching up with crabcake."
-        case .offline: "Changes are saved on this phone and will sync when crabcake is reachable."
-        case .authFailed: "The server rejected this phone's token. Run food rotate-token on crabcake and update Secrets.swift."
+        case .syncing(let n): n > 0 ? "Sending \(n) change\(n == 1 ? "" : "s") to your server." : "Catching up with your server."
+        case .offline: "Changes are saved on this phone and will sync when your server is reachable."
+        case .authFailed: "The server didn't accept this phone's token. Make a new one with food token new on the server, then use Change server."
         case .demo: "Sample meals, foods and goals on this phone. Nothing is sent to the server."
         }
     }
@@ -432,13 +467,19 @@ private struct BasisSection: View {
 // MARK: - About
 
 private struct AboutSection: View {
+    @Environment(Store.self) private var store
     private var version: String {
         let info = Bundle.main.infoDictionary
         let v = info?["CFBundleShortVersionString"] as? String ?? "1.0"
         let b = info?["CFBundleVersion"] as? String ?? "1"
         return "Version \(v) (\(b))"
     }
-    private var tokenSet: Bool { !Secrets.token.isEmpty && Secrets.token != "placeholder" }
+    private var tokenSet: Bool { store.isDemo || store.api != nil }
+    private var zoneSource: String {
+        _ = store.zoneChanges
+        if store.isDemo { return "This phone's (demo data)" }
+        return Days.hasServerZone() ? "From your server" : "This phone's, until the first sync"
+    }
 
     var body: some View {
         Section {
@@ -447,7 +488,7 @@ private struct AboutSection: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Plate").font(.title3.weight(.semibold))
                     Text(version).font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
-                    Text("Built for Shlok").font(.footnote).foregroundStyle(.tertiary)
+                    Text("Your food log, on your own server").font(.footnote).foregroundStyle(.tertiary)
                 }
             }
             .padding(.vertical, 6)
@@ -455,11 +496,18 @@ private struct AboutSection: View {
                 Label(tokenSet ? "Token set" : "Missing", systemImage: tokenSet ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                     .labelStyle(TrailingIconLabelStyle(tint: tokenSet ? Palette.fiber : Palette.over))
             }
-            LabeledContent("Time zone", value: "America/Chicago")
+            LabeledContent {
+                Text(Days.zone.identifier)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Time zone")
+                    Text(zoneSource).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
         } header: {
             Text("About")
         } footer: {
-            Text("The agent on crabcake does most of the logging. This app is the fast place to look, and to log by hand.")
+            Text("Days follow your server's time zone, so this app, the server and its command line agree on what \"today\" is. Anything that can run the food command on your server, from you to an AI agent, logs to the same place; this app is the fast place to look, and to log by hand.")
         }
     }
 }

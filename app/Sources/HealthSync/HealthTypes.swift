@@ -1,4 +1,4 @@
-// Generated from crabcake:~/Projects/personal-health/server/src/types.tsv, every type the Shortcuts picker offers. Regenerate rather than edit. NikeFuel is left out: it's deprecated, and a
+// Generated from the Personal Health server's types.tsv, every type the Shortcuts picker offers. Regenerate rather than edit. NikeFuel is left out: it's deprecated, and a
 // type HealthKit refuses to read would crash the permission request.
 import HealthKit
 

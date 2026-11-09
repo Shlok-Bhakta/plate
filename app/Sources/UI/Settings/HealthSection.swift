@@ -1,6 +1,8 @@
-// Settings → Apple Health: the state of the HealthKit sync to crabcake's health service (Sources/HealthSync),
-// a Sync now button, and an Activity screen with this run's notes and the breadcrumbs of this run and the last.
-// The views only read HealthSync; they never change how or when it syncs. In demo mode they show a fixture.
+// Settings → Apple Health. In builds with HealthSecrets.swift: the state of the HealthKit sync to the
+// separate health server (Sources/HealthSync), a Sync now button, and an Activity screen with this run's
+// notes and the breadcrumbs of this run and the last. Those views only read HealthSync; they never change
+// how or when it syncs. Other builds show the daily totals sent to the food server instead
+// (HealthDaysSection). In demo mode they show a fixture.
 import HealthKit
 import SwiftUI
 
@@ -88,7 +90,9 @@ struct HealthSection: View {
     @Binding var showActivity: Bool
 
     var body: some View {
-        if store.isDemo {
+        if !BuildFeatures.healthServer {
+            HealthDaysSection()
+        } else if store.isDemo {
             let state = HealthSyncState.demo
             HealthSectionBody(state: state, permission: state.requested ? .answered : .notAsked,
                               showActivity: $showActivity, syncNow: { Haptics.light() }, allow: { Haptics.light() })
@@ -180,7 +184,7 @@ private struct HealthSectionBody: View {
         } header: {
             Text("Apple Health")
         } footer: {
-            Text("Every Health type goes to crabcake the first time you unlock after 3 AM, and whenever you open Plate. Health can't be read while the phone is locked.")
+            Text("Every Health type goes to your health server the first time you unlock after 3 AM, and whenever you open Plate. Health can't be read while the phone is locked.")
         }
     }
 
@@ -199,7 +203,7 @@ private struct HealthSectionBody: View {
 
     private var detail: String {
         let all = state.sent.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)))
-        if !state.requested { return "Plate sends your Health data to your own server. Allow access once to start." }
+        if !state.requested { return "Plate sends your Health data to your own health server. Allow access once to start." }
         if state.busy {
             let type = state.currentType.map { " · \($0)" } ?? ""
             return "Type \(min(state.typesDone + 1, state.typeCount)) of \(state.typeCount)\(type)\n\(state.runSent.formatted()) samples this run"
@@ -316,7 +320,7 @@ private struct HealthActivityBody: View {
                 } header: {
                     Text("Previous run")
                 } footer: {
-                    Text("Sent to crabcake at launch as a diag row, so a crash leaves a trace.")
+                    Text("Sent to the health server at launch as a diag row, so a crash leaves a trace.")
                 }
             }
             if state.requested {

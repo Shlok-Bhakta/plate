@@ -9,3 +9,8 @@ server/target/
 Secrets.swift
 HealthSecrets.swift
 app/build/
+# Plate app: local build settings (bundle id, team, secrets location) and the generated Xcode project.
+app/local.env
+app/Local.xcconfig
+app/Plate.xcodeproj/
+app/DerivedData/

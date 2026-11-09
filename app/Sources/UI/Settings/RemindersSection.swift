@@ -66,7 +66,7 @@ struct RemindersSection: View {
     }
 }
 
-/// A check, the meal name and a compact time picker (Chicago wall-clock time, like every day key).
+/// A check, the meal name and a compact time picker (wall-clock time in the server's zone, like every day key).
 private struct SlotRow: View {
     var title: String
     var detail: String?

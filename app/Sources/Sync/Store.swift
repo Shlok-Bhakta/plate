@@ -1,5 +1,6 @@
 // The app's single source of truth: an offline-first cache of every synced table, a persisted outbox
-// with optimistic writes, a flush with backoff, and a foreground long-poll on /v1/sync.
+// with optimistic writes, a flush with backoff, and a foreground long-poll on /v1/sync. The server comes
+// from ServerSettings (onboarding or a compiled-in Secrets.swift); `connect` and `signOut` change it.
 //
 // Views read derived, per-day data (`summary(for:)`), never the raw tables, so a change to one day
 // recomputes only that day.
@@ -71,7 +72,10 @@ final class Store {
     private(set) var proteinCelebration = 0
 
     let isDemo: Bool
-    let api: APIClient?
+    /// nil until a server is configured (onboarding shows), and in demo mode.
+    private(set) var api: APIClient?
+    /// Bumped when the server's time zone changes day keys; RootView rolls "today" and reminders follow.
+    private(set) var zoneChanges = 0
 
     // MARK: Internal state
 
@@ -81,6 +85,10 @@ final class Store {
     @ObservationIgnored private var usage: [String: (count: Int, meals: [Meal: Int], last: Entry)] = [:]
     @ObservationIgnored private var inFlight: Set<UUID> = []
     @ObservationIgnored private var flushing = false
+    /// Bumped by connect and sign-out, so a sync that was in flight for the old server is dropped.
+    @ObservationIgnored private var generation = 0
+    /// GET /v1/meta is read once per launch (and after connecting) for the server's time zone.
+    @ObservationIgnored private var metaFetched = false
     /// Set when the server refused a write; the flush ends with a full sync.
     @ObservationIgnored private var needsFullSync = false
     @ObservationIgnored private var flushBackoff = Backoff()
@@ -108,7 +116,7 @@ final class Store {
             db = DemoData.database()
             hasData = true
         } else {
-            api = APIClient(baseURL: Secrets.serverURL, token: Secrets.token)
+            api = ServerSettings.load().flatMap { APIClient(baseURL: $0.url, token: $0.token) }
             if let data = try? Data(contentsOf: directory.appending(path: "cache.json")),
                let cached = try? JSONDecoder().decode(LocalDatabase.self, from: data) {
                 db = cached
@@ -138,7 +146,11 @@ final class Store {
         return .synced
     }
 
-    var serverLabel: String { api?.hostLabel ?? "Demo data" }
+    var serverLabel: String { api?.hostLabel ?? (isDemo ? "plate.example.com" : "Not connected") }
+    /// The configured server's URL, to prefill Settings → Change server.
+    var serverURL: String? { api?.base.absoluteString }
+    /// No server yet: the app shows onboarding.
+    var needsServer: Bool { !isDemo && api == nil }
 
     func summary(for day: String) -> DaySummary { summaries[day] ?? DaySummary(day: day, entries: []) }
 
@@ -437,6 +449,7 @@ final class Store {
                 authFailed = false
                 isLive = true
                 lastSyncAt = Date()
+                if !metaFetched { await refreshMeta(api) }
                 if !outbox.isEmpty { await flush() }
                 // A long-poll that comes straight back with nothing new would spin; pace it.
                 if wait > 0 && !changed && Date().timeIntervalSince(started) < 1 {
@@ -462,11 +475,13 @@ final class Store {
     @discardableResult
     private func syncOnce(_ api: APIClient, full: Bool = false, wait: Int) async throws -> Bool {
         let previous = syncQueue
+        let generation = generation
         let task = Task { @MainActor [weak self] () async throws -> Bool in
             await previous?.value
             try Task.checkCancellation()
-            guard let self else { return false }
+            guard let self, self.generation == generation else { return false }
             let payload = try await api.sync(since: full ? 0 : self.version, wait: wait)
+            guard self.generation == generation else { return false }
             return self.apply(payload)
         }
         syncQueue = Task { _ = await task.result }
@@ -500,12 +515,15 @@ final class Store {
         guard let api, !flushing, !outbox.isEmpty else { return }
         flushing = true
         defer { flushing = false }
+        let generation = generation
         while !outbox.isEmpty {
             let batch = outbox.batch(max: 100)
             let ids = Set(batch.map(\.id))
             inFlight = ids
             do {
                 let result = try await api.mutations(batch.map(\.mutation))
+                // Signed out or switched servers while this was in flight.
+                guard self.generation == generation else { return }
                 inFlight = []
                 outbox.remove(ids)
                 handle(result, sent: batch)
@@ -624,6 +642,82 @@ final class Store {
     func serverSuggestions(meal: Meal, day: String) async -> Suggestions? {
         guard let api else { return nil }
         return try? await api.suggest(meal: meal, day: day)
+    }
+
+    // MARK: - Server
+
+    /// GET /v1/meta: the server's time zone becomes the zone of every day key (cached for next launch).
+    private func refreshMeta(_ api: APIClient) async {
+        guard let meta = try? await api.meta() else { return }
+        metaFetched = true
+        applyZone(meta.timezone)
+    }
+
+    private func applyZone(_ identifier: String?) {
+        guard Days.useServerZone(identifier) else { return }
+        // "Today" and the 90-day usage window moved with the zone.
+        rebuildUsage()
+        zoneChanges += 1
+        onLogChange?()
+    }
+
+    /// Saves a server that ServerCheck accepted and starts syncing with it. The same server again (a new
+    /// token) keeps this phone's cache and unsent changes; a different one replaces them with its log.
+    func connect(_ result: ServerCheckResult) {
+        guard !isDemo else { return }
+        let sameServer = api.map { $0.base.absoluteString == result.config.url } ?? false
+        stopLive()
+        retryTask?.cancel()
+        generation += 1
+        if !sameServer { resetLocal() }
+        if !ServerSettings.save(result.config) {
+            Toasts.shared.message("Couldn't save the token in the Keychain, so Plate will ask again next launch",
+                                  symbol: "exclamationmark.triangle.fill")
+        }
+        api = APIClient(baseURL: result.config.url, token: result.config.token)
+        authFailed = false
+        isOnline = true
+        metaFetched = result.timezone != nil
+        applyZone(result.timezone)
+        apply(result.payload)
+        lastSyncAt = Date()
+        if !sameServer { HealthDaysPush.shared.serverChanged() }
+        if active { startLive() }
+        Task { await flush() }
+    }
+
+    /// Forgets the server and the token, and deletes this phone's copy of the log and its unsent changes.
+    /// The log itself stays on the server.
+    func signOut() {
+        guard !isDemo else { return }
+        stopLive()
+        retryTask?.cancel()
+        generation += 1
+        ServerSettings.clear()
+        api = nil
+        authFailed = false
+        isOnline = true
+        metaFetched = false
+        resetLocal()
+        if Days.forgetServerZone() { zoneChanges += 1 }
+        HealthDaysPush.shared.serverChanged()
+        onLogChange?()
+    }
+
+    /// Empties the cache and the outbox, in memory and on disk.
+    private func resetLocal() {
+        saveTask?.cancel()
+        db = LocalDatabase()
+        outbox = Outbox()
+        inFlight = []
+        needsFullSync = false
+        flushBackoff.reset()
+        arrivals = [:]
+        lastSyncAt = nil
+        hasData = false
+        try? FileManager.default.removeItem(at: cacheURL)
+        try? FileManager.default.removeItem(at: outboxURL)
+        rebuildAll()
     }
 
     // MARK: - Merging and indexes

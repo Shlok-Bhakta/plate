@@ -39,6 +39,8 @@ final class Router {
     var todayPath: [TodayRoute] = []
     /// Set when a health tile is tapped; Trends (wave 2) scrolls to that chart.
     var trendsFocus: String?
+    /// A plate://setup link that was opened: onboarding fills it in, otherwise Change server opens with it.
+    var setupLink: SetupLink?
 
     /// The meal the Quick Log bar logs to, from the time of day.
     var logMeal: Meal { Days.meal() }
@@ -83,14 +85,29 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var router = router
-        TabView(selection: $router.tab) {
-            Tab("Today", systemImage: "fork.knife", value: AppTab.today) { TodayView() }
-            Tab("Trends", systemImage: "chart.xyaxis.line", value: AppTab.trends) { TrendsView() }
-            Tab("Library", systemImage: "books.vertical", value: AppTab.library) { LibraryView() }
-            Tab(value: AppTab.search, role: .search) { SearchTabView() }
+        Group {
+            if store.needsServer {
+                OnboardingView()
+                    .transition(.opacity)
+            } else {
+                TabView(selection: $router.tab) {
+                    Tab("Today", systemImage: "fork.knife", value: AppTab.today) { TodayView() }
+                    Tab("Trends", systemImage: "chart.xyaxis.line", value: AppTab.trends) { TrendsView() }
+                    Tab("Library", systemImage: "books.vertical", value: AppTab.library) { LibraryView() }
+                    Tab(value: AppTab.search, role: .search) { SearchTabView() }
+                }
+                .tabBarMinimizeBehavior(.onScrollDown)
+                .modifier(QuickLogAccessory(enabled: router.tab != .search))
+                .sheet(item: $router.setupLink) { link in
+                    NavigationStack { ServerConnectView(mode: .change, link: link) }
+                }
+            }
         }
-        .tabBarMinimizeBehavior(.onScrollDown)
-        .modifier(QuickLogAccessory(enabled: router.tab != .search))
+        .animation(Motion.smooth, value: store.needsServer)
+        .onChange(of: store.needsServer) { _, needs in
+            // Just connected: start live sync and offer the reminders intro that onboarding held back.
+            if !needs { Reminders.shared.becameActive() }
+        }
         .sheet(item: $router.add) { request in
             AddSheet(request: request)
                 .zoomDestination(request.sourceID, zoom)
@@ -106,8 +123,14 @@ struct RootView: View {
         }
         .onChange(of: phase) { _, now in
             // Apple Health: opening the app always syncs, as in the Personal Health app. It's a no-op
-            // until launch has registered the observers, and while a sync is running.
-            if now == .active && !store.isDemo { HealthSync.shared.syncEverything() }
+            // until launch has registered the observers, and while a sync is running. Without a health
+            // server, the daily totals go to the food server instead (at most every 15 minutes).
+            guard now == .active && !store.isDemo else { return }
+            if BuildFeatures.healthServer {
+                HealthSync.shared.syncEverything()
+            } else {
+                Task { await HealthDaysPush.shared.pushIfDue() }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in router.rollDayIfNeeded() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
@@ -116,8 +139,13 @@ struct RootView: View {
         }
         .modifier(ReminderIntro())
         .onChange(of: router.today) { _, _ in Reminders.shared.reschedule() }
+        .onChange(of: store.zoneChanges) { _, _ in
+            // The server's time zone arrived or changed: "today" may be another day now.
+            router.rollDayIfNeeded()
+            Reminders.shared.reschedule()
+        }
         .task(id: router.today) {
-            // Midnight in America/Chicago, which the system's day-change notice misses on a phone in another zone.
+            // Midnight in the server's zone, which the system's day-change notice misses on a phone in another zone.
             while !Task.isCancelled {
                 let midnight = Days.calendar.startOfDay(for: Days.date(Days.add(1, to: router.today)))
                 let wait = min(3600, max(1, midnight.timeIntervalSince(Days.now()) + 1))
@@ -273,8 +301,8 @@ struct SyncStatusPill: View {
         }
         .tint(.primary)
         .popover(isPresented: $explain) {
-            Text(state == .syncing(pending: 0) ? "Connecting to crabcake…"
-                 : "Changes are saved on this phone and will sync when crabcake is reachable.")
+            Text(state == .syncing(pending: 0) ? "Connecting to your server…"
+                 : "Changes are saved on this phone and will sync when your server is reachable.")
                 .font(.subheadline)
                 .padding()
                 .frame(idealWidth: 260)
