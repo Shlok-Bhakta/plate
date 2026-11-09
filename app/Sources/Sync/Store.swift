@@ -93,6 +93,8 @@ final class Store {
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private var cacheURL: URL { directory.appending(path: "cache.json") }
+    /// Called after the log or the goals change, from this phone or from sync (meal reminders reschedule).
+    @ObservationIgnored var onLogChange: (@MainActor () -> Void)?
     @ObservationIgnored private var outboxURL: URL { directory.appending(path: "outbox.json") }
 
     static let shared = Store()
@@ -344,6 +346,7 @@ final class Store {
         goals = g
         enqueue(.upsert(.goals, g))
         afterWrite()
+        onLogChange?()
     }
 
     private func write(_ entries: [Entry], stamp: Bool = true) {
@@ -636,7 +639,10 @@ final class Store {
         hasData = true
         if !result.changedDays.isEmpty { refresh(days: result.changedDays) }
         if result.foodsChanged { rebuildFoods() }
-        if result.goalsChanged { goals = db.goals }
+        if result.goalsChanged {
+            goals = db.goals
+            onLogChange?()
+        }
         if result.healthChanged { healthDays = db.healthDays.filter { !$0.value.deleted } }
         if !wasEmpty && !result.arrivedEntryIDs.isEmpty {
             let now = Date()
@@ -683,6 +689,7 @@ final class Store {
         pendingCount = outbox.count
         rebuildUsage()
         rebuildFoods()
+        onLogChange?()
     }
 
     private func refresh(days: Set<String>) {
@@ -693,6 +700,7 @@ final class Store {
         for day in days { s[day] = DaySummary(day: day, entries: (entriesByDay[day] ?? []).compactMap { db.entries[$0] }) }
         summaries = s
         rebuildUsage()
+        onLogChange?()
     }
 
     private func rebuildUsage() {

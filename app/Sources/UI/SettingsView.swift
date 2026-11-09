@@ -1,5 +1,6 @@
 // DESIGN 4.10 Settings, pushed from the gear in Today: the server and sync status card, Apple Health
-// (Settings/HealthSection.swift), App Icon (Settings/AppIconSection.swift), Goals (mode,
+// (Settings/HealthSection.swift), App Icon (Settings/AppIconSection.swift), Units, Reminders
+// (Settings/RemindersSection.swift), Goals (mode,
 // plan, kcal and macro targets with auto/override badges and inline editors, water, micronutrients,
 // meal split, limits), "How your goal is set" from `goals.basis`, and About. Goal writes go through
 // Store.updateGoals; the server recomputes targets and the app shows "Recalculating…" until they sync.
@@ -21,6 +22,7 @@ struct SettingsView: View {
                 HealthSection(showActivity: $showHealthActivity).id("health")
                 AppIconSection().id("appicon")
                 UnitsSection().id("units")
+                RemindersSection().id("reminders")
                 if let g = store.goals {
                     goalsSection(g)
                     BasisSection(goals: g).id("basis")
@@ -38,13 +40,13 @@ struct SettingsView: View {
             .navigationDestination(isPresented: $showHealthActivity) { HealthActivityView() }
             .onChange(of: store.goals?.version) { _, v in GoalsRecalc.shared.observe(v) }
             .task {
-                // Debug: -PlateScreen goals | basis | appicon | units | about | health | micros | mealsplit | limits | healthlog
+                // Debug: -PlateScreen goals | basis | appicon | units | reminders | about | health | micros | mealsplit | limits | healthlog
                 switch UserDefaults.standard.string(forKey: "PlateScreen") {
                 case "micros": showMicros = true
                 case "mealsplit": showSplit = true
                 case "limits": showLimits = true
                 case "healthlog": showHealthActivity = true
-                case let target? where ["goals", "basis", "appicon", "units", "about", "health"].contains(target):
+                case let target? where ["goals", "basis", "appicon", "units", "reminders", "about", "health"].contains(target):
                     try? await Task.sleep(for: .milliseconds(500))
                     proxy.scrollTo(target, anchor: ["health", "units", "appicon"].contains(target) ? .center : .top)
                 default: break

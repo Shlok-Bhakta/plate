@@ -102,6 +102,7 @@ struct RootView: View {
         .onChange(of: phase, initial: true) { _, now in
             if now == .active { router.rollDayIfNeeded() }
             store.setActive(now == .active)
+            if now == .active { Reminders.shared.becameActive() }
         }
         .onChange(of: phase) { _, now in
             // Apple Health: opening the app always syncs, as in the Personal Health app. It's a no-op
@@ -111,7 +112,10 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in router.rollDayIfNeeded() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             router.rollDayIfNeeded()
+            Reminders.shared.reschedule()
         }
+        .modifier(ReminderIntro())
+        .onChange(of: router.today) { _, _ in Reminders.shared.reschedule() }
         .task(id: router.today) {
             // Midnight in America/Chicago, which the system's day-change notice misses on a phone in another zone.
             while !Task.isCancelled {

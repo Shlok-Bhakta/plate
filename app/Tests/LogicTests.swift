@@ -579,6 +579,118 @@ if let d = UserDefaults(suiteName: suite) {
     d.removePersistentDomain(forName: suite)
 }
 
+// MARK: Meal reminders (which notifications should exist)
+
+let rDay = "2026-11-09"
+func rAt(_ day: String, _ h: Int, _ m: Int) -> Date { ReminderPlan.fireDate(day: day, minutes: h * 60 + m) }
+func rEntry(_ day: String, _ meal: Meal, _ name: String = "Bowl", kcal: Double = 500, protein: Double? = 30,
+            source: String = "app") -> Entry {
+    var n: NutrientMap = ["kcal": kcal]
+    if let protein { n["protein"] = protein }
+    var e = Entry(day: day, meal: meal, name: name, nutrients: n, source: source)
+    e.loggedAt = Int(rAt(day, 12, 0).timeIntervalSince1970 * 1000)
+    return e
+}
+func rPlan(_ entries: [Entry], at now: Date, _ settings: ReminderSettings = ReminderSettings(),
+           goals: Goals? = nil) -> [PlannedReminder] {
+    ReminderPlan.plan(settings, now: now, goals: goals, summary: { d in DaySummary(day: d, entries: entries) })
+}
+func rIDs(_ plan: [PlannedReminder]) -> [String] {
+    plan.map { $0.id.replacingOccurrences(of: ReminderPlan.prefix, with: "") }
+}
+
+let rDefaults = ReminderSettings()
+check(rDefaults.enabled && rDefaults.breakfast == .init(on: true, minutes: 630) && rDefaults.lunch == .init(on: true, minutes: 870)
+      && rDefaults.dinner == .init(on: true, minutes: 1230) && rDefaults.summary == .init(on: false, minutes: 1290),
+      "defaults: on, 10:30 / 14:30 / 20:30, summary 21:30 off")
+check(rIDs(rPlan([], at: rAt(rDay, 9, 0))) == ["2026-11-09.breakfast", "2026-11-09.lunch", "2026-11-09.dinner",
+                                               "2026-11-10.breakfast", "2026-11-10.lunch", "2026-11-10.dinner"],
+      "nothing logged at 9:00: today's three and tomorrow's three, in time order")
+let rLunchAt = rPlan([], at: rAt(rDay, 9, 0))[1].fireAt
+check(Days.key(rLunchAt) == rDay && Days.calendar.dateComponents([.hour, .minute], from: rLunchAt) == DateComponents(hour: 14, minute: 30),
+      "lunch fires at 14:30 Chicago time")
+check(rIDs(rPlan([rEntry(rDay, .lunch, source: "agent")], at: rAt(rDay, 12, 0))) == ["2026-11-09.dinner", "2026-11-10.breakfast",
+                                                                                   "2026-11-10.lunch", "2026-11-10.dinner"],
+      "at noon: breakfast's time has passed, lunch the agent already logged is skipped")
+check(!rIDs(rPlan([], at: rAt(rDay, 14, 30))).contains("2026-11-09.lunch")
+      && rIDs(rPlan([], at: rAt(rDay, 14, 29))).contains("2026-11-09.lunch"), "a reminder at exactly now is already due, not pending")
+let rLogged = [rEntry(rDay, .breakfast), rEntry(rDay, .lunch), rEntry(rDay, .dinner)]
+check(rIDs(rPlan(rLogged, at: rAt(rDay, 8, 0))) == ["2026-11-10.breakfast", "2026-11-10.lunch", "2026-11-10.dinner"],
+      "every meal logged today: only tomorrow's")
+var rWater = Entry(day: rDay, meal: .lunch, name: "Water", nutrients: ["water": 250])
+rWater.loggedAt = 1
+var rGone = rEntry(rDay, .lunch)
+rGone.deleted = true
+check(rIDs(rPlan([rWater, rGone, rEntry(rDay, .snack)], at: rAt(rDay, 12, 0))).contains("2026-11-09.lunch"),
+      "water, a deleted entry and a snack don't count as lunch")
+check(rIDs(rPlan([rEntry("2026-11-10", .breakfast)], at: rAt(rDay, 22, 0))) == ["2026-11-10.lunch", "2026-11-10.dinner"],
+      "late evening: tomorrow's breakfast already logged (planned ahead) is skipped")
+check(rIDs(rPlan([], at: rAt(rDay, 23, 59))).count == 3, "just before midnight: tomorrow's three")
+
+var rOff = ReminderSettings()
+rOff.enabled = false
+check(rPlan([], at: rAt(rDay, 9, 0), rOff).isEmpty, "master switch off: nothing")
+var rNoLunch = ReminderSettings()
+rNoLunch.lunch.on = false
+rNoLunch.dinner.minutes = 19 * 60
+check(rIDs(rPlan([], at: rAt(rDay, 12, 0), rNoLunch)) == ["2026-11-09.dinner", "2026-11-10.breakfast", "2026-11-10.dinner"]
+      && rPlan([], at: rAt(rDay, 12, 0), rNoLunch)[0].fireAt == rAt(rDay, 19, 0), "unchecked meals are skipped; edited times are used")
+
+let rYesterday = rPlan([rEntry("2026-11-08", .lunch)], at: rAt(rDay, 9, 0))
+check(rYesterday.filter(\.sameAsYesterday).map(\.id) == [ReminderPlan.prefix + "2026-11-09.lunch"],
+      "Same as yesterday is offered only where the day before has that meal")
+check(rPlan([rEntry(rDay, .dinner)], at: rAt(rDay, 9, 0)).first { $0.id.hasSuffix("2026-11-10.dinner") }?.sameAsYesterday == true,
+      "tomorrow's dinner offers today's dinner")
+let rCopy = rPlan([], at: rAt(rDay, 9, 0))
+check(rCopy[1].title == "Lunch? 🍽" && rCopy[1].body == "Snap a photo or tap to log." && rCopy[0].title.hasPrefix("Breakfast?")
+      && !rCopy.contains { $0.body.contains("!") || $0.title.contains("!") }, "short, warm copy, no exclamation marks")
+
+var rSummaryOn = ReminderSettings()
+rSummaryOn.summary.on = true
+var rGoals = Goals()
+rGoals.targets = ["kcal": 2190, "protein": 150]
+rGoals.overrides = ["protein": 160]
+let rDayLog = [rEntry(rDay, .breakfast, kcal: 600, protein: 40), rEntry(rDay, .lunch, kcal: 1250, protein: 52)]
+let rWithSummary = rPlan(rDayLog, at: rAt(rDay, 15, 0), rSummaryOn, goals: rGoals)
+check(rIDs(rWithSummary) == ["2026-11-09.dinner", "2026-11-09.summary", "2026-11-10.breakfast", "2026-11-10.lunch", "2026-11-10.dinner"],
+      "summary at 21:30 for today only")
+check(rWithSummary[1].title == "Today" && rWithSummary[1].body == "1,850 / 2,190 kcal · 92 / 160 g protein",
+      "summary line: \(rWithSummary[1].body)")
+check(ReminderPlan.summaryLine(DaySummary(day: rDay, entries: rDayLog), goals: nil) == "1,850 kcal · 92 g protein", "no goals: amounts only")
+check(ReminderPlan.summaryLine(DaySummary(day: rDay, entries: rDayLog + [rEntry(rDay, .snack, kcal: 100, protein: nil)]), goals: rGoals)
+      == "1,950 / 2,190 kcal · ≥ 92 / 160 g protein", "partial protein reads ≥, never as a shortfall")
+check(!rIDs(rPlan([], at: rAt(rDay, 15, 0), rSummaryOn)).contains("2026-11-09.summary"), "no summary of an empty day")
+check(!rIDs(rPlan(rDayLog, at: rAt(rDay, 21, 30), rSummaryOn)).contains { $0.hasSuffix("summary") }, "summary time passed")
+
+check(ReminderPlan.parse(ReminderPlan.prefix + "2026-11-09.lunch")! == ("2026-11-09", .meal(.lunch))
+      && ReminderPlan.parse(ReminderPlan.prefix + "2026-11-09.summary")! == ("2026-11-09", .summary)
+      && ReminderPlan.parse("plate.reminder.test") == nil && ReminderPlan.parse("other.2026-11-09.lunch") == nil
+      && ReminderPlan.parse(ReminderPlan.prefix + "2026-11-09.snack") == nil, "identifiers round trip")
+let rDelivered = ["2026-11-08.dinner", "2026-11-08.summary", "2026-11-09.breakfast", "2026-11-09.lunch", "2026-11-09.summary"]
+    .map { ReminderPlan.prefix + $0 } + ["someone.else"]
+check(rIDs(ReminderPlan.plan(ReminderSettings(), now: .distantPast, goals: nil, summary: { DaySummary(day: $0, entries: []) })).isEmpty == false, "plan works from any date")
+check(ReminderPlan.staleDelivered(rDelivered, now: rAt(rDay, 15, 0), summary: { DaySummary(day: $0, entries: [rEntry(rDay, .lunch)]) })
+      .map { $0.replacingOccurrences(of: ReminderPlan.prefix, with: "") } == ["2026-11-08.dinner", "2026-11-08.summary", "2026-11-09.lunch"],
+      "clear yesterday's and a logged meal's delivered reminders; keep an unlogged breakfast and today's summary")
+
+let rSpring = ReminderPlan.fireDate(day: "2026-03-08", minutes: 10 * 60 + 30)
+check(Days.calendar.dateComponents([.hour, .minute], from: rSpring) == DateComponents(hour: 10, minute: 30)
+      && ReminderPlan.fireDate(day: "2026-03-09", minutes: 630).timeIntervalSince(rSpring) == 24 * 3600
+      && ReminderPlan.fireDate(day: "2026-03-08", minutes: 630).timeIntervalSince(ReminderPlan.fireDate(day: "2026-03-07", minutes: 630)) == 23 * 3600,
+      "wall-clock times across the DST change")
+check(ReminderPlan.timeLabel(630) == "10:30 AM" && ReminderPlan.timeLabel(0) == "12:00 AM" && ReminderPlan.timeLabel(870) == "2:30 PM"
+      && ReminderPlan.timeLabel(720) == "12:00 PM", "time labels")
+
+var rStored: [String: Any] = [:]
+var rCustom = ReminderSettings()
+rCustom.enabled = false
+rCustom.lunch = .init(on: false, minutes: 13 * 60)
+rCustom.summary.on = true
+for (k, v) in rCustom.stored { rStored[k] = v }
+check(ReminderSettings.load { rStored[$0] } == rCustom && rStored.keys.allSatisfy { $0.hasPrefix("reminders.") }, "settings round trip under reminders.*")
+check(ReminderSettings.load { _ in nil } == ReminderSettings()
+      && ReminderSettings.load { $0 == "reminders.lunch.time" ? 5000 : nil }.lunch.minutes == 870, "missing or bad values keep defaults")
+
 // MARK: Demo fixture
 
 let demo = DemoData.database(today: "2026-11-08")

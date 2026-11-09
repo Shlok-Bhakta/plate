@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 1. Info.plist lint and bundle identity, including the Health keys; the alternate icon sets match
+# 1. Info.plist lint and bundle identity, including the Health keys and the reminders' background refresh; the alternate icon sets match
 # Settings → App Icon. 2. The health sync's persisted state
 # (UserDefaults keys, anchors, cache files) is unchanged from the Personal Health app. 3. The app typechecks
 # for a device. 4. Logic tests for Sources/Core on the Mac: serving scaling, nutrient sums, LWW merge,
@@ -37,6 +37,11 @@ assert info["NSHealthShareUsageDescription"]
 assert info["NSHealthUpdateUsageDescription"]
 assert info["NSHealthClinicalHealthRecordsShareUsageDescription"]
 assert "UIUserInterfaceStyle" not in info, "light and dark must both be allowed"
+# Meal reminders: a BGAppRefreshTask reschedules them (no entitlement needed for either key).
+assert info["UIBackgroundModes"] == ["fetch"], info.get("UIBackgroundModes")
+assert info["BGTaskSchedulerPermittedIdentifiers"] == ["app.marginallybetter.personalhealth.reminders"]
+reminders = open("Sources/Reminders/Reminders.swift").read()
+assert 'refreshTaskID = "app.marginallybetter.personalhealth.reminders"' in reminders
 print("Info.plist ok")
 PY
 python3 Tests/health_state_test.py

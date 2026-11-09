@@ -22,6 +22,8 @@
   <key>NSHealthShareUsageDescription</key><string>Plate reads your Health data and sends it to your own server, crabcake, over Tailscale. Nothing goes anywhere else.</string>
   <key>NSHealthUpdateUsageDescription</key><string>Plate never writes to Health.</string>
   <key>NSHealthClinicalHealthRecordsShareUsageDescription</key><string>Plate doesn't read clinical records.</string>
+  <key>UIBackgroundModes</key><array><string>fetch</string></array>
+  <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>app.marginallybetter.personalhealth.reminders</string></array>
   <key>NSCameraUsageDescription</key><string>Plate uses the camera to read barcodes on food packages, so you can log them in one tap.</string>
 </dict>
 </plist>

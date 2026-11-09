@@ -31,6 +31,9 @@
 //                     -PlateSetIcon E1|D1|D2|D3|D4|E2|E3|E4 switches the home-screen icon a second after launch;
 //                     -PlateGoalEdit <key> opens a goal's inline editor;
 //                     -PlateHealth syncing|retry|none shows another Apple Health state in demo mode
+//   Reminders: -PlateScreen reminders (Settings, scrolled to Reminders); -PlateReminders denied shows the
+//              "off in iOS Settings" state in demo mode; -PlateRemindersIntro YES shows the one-time intro in
+//              demo mode; -PlateTestReminder breakfast|lunch|dinner|summary delivers one in 4 s
 import SwiftUI
 import UIKit
 
@@ -56,8 +59,20 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         if let previous, previous.contains("FATAL") {
             GalaReporter.log("Plate previous run:\n" + previous.split(separator: "\n").suffix(60).joined(separator: "\n"))
         }
+        // Meal reminders: the notification delegate and the background refresh handler must be set up
+        // before launch ends, so a tapped reminder or a refresh that launched the app is delivered.
+        Reminders.shared.start()
         // Demo mode never touches Health or the network.
         guard !UserDefaults.standard.bool(forKey: "PlateDemo") else { return true }
+        if application.applicationState == .background {
+            // A HealthKit background wake (or a reminder action) launched the app: sync the food log once so
+            // the reminders see what the agent logged. Its own background time, apart from the Health sync's.
+            Task { @MainActor in
+                let id = application.beginBackgroundTask(withName: "reminders") {}
+                await Reminders.shared.backgroundRefresh()
+                application.endBackgroundTask(id)
+            }
+        }
         // The health sync's launch path, unchanged from the Personal Health app. Background delivery only
         // wakes the app for observers registered during launch.
         Task { @MainActor in
@@ -137,6 +152,9 @@ enum DebugLaunch {
                 AppIconStore.shared.select(icon)
             }
         }
+        if let name = defaults.string(forKey: "PlateTestReminder") {
+            Task { await Reminders.shared.sendTest(name) }
+        }
         if defaults.bool(forKey: "PlateToast"), let e = store.summary(for: Days.today).entries(.breakfast).last {
             Task {
                 try? await Task.sleep(for: .milliseconds(900))
@@ -154,7 +172,7 @@ enum DebugLaunch {
         case "scanner": router.openAdd(start: .scanner)
         case "entry":
             if let e = store.summary(for: router.day).entries(.breakfast).first { router.editing = EntryRef(id: e.id) }
-        case "settings", "goals", "basis", "appicon", "units", "about", "health", "healthlog", "micros", "mealsplit", "limits":
+        case "settings", "goals", "basis", "appicon", "units", "reminders", "about", "health", "healthlog", "micros", "mealsplit", "limits":
             router.todayPath = [.settings]
         case "nutrients": router.todayPath = [.nutrients(day: router.day)]
         case "trends": router.tab = .trends
