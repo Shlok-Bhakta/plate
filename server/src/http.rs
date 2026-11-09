@@ -295,13 +295,13 @@ fn connection(state: &State, stream: TcpStream, deadline: Duration, busy: bool) 
     if writer.write_all(head.as_bytes()).and_then(|_| writer.write_all(text.as_bytes())).is_err() {
         return;
     }
-    // Closing with unread input would reset the connection and could lose the reply, so after an
-    // error that left some of the request unread, drain what's still coming for a moment.
+    // Close gracefully: send FIN, then wait for the peer to close before dropping the socket.
+    // Dropping it straight away can reset the connection and lose the end of a large reply; behind
+    // `tailscale serve`, replies over about 128 KB stalled until the client timed out. The peer
+    // closes as soon as it has the whole reply (Connection: close), so this rarely waits long.
     let _ = writer.shutdown(Shutdown::Write);
-    if status != 200 {
-        let _ = writer.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = (&writer).take(4 * MAX_BODY as u64).read_to_end(&mut Vec::new());
-    }
+    let _ = writer.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = (&writer).take(4 * MAX_BODY as u64).read_to_end(&mut Vec::new());
 }
 
 type Reply = Result<Value, (u16, String)>;
