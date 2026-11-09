@@ -1,12 +1,12 @@
 # In-app food-logging agent: decision doc
 
-2026-11-09. Research only; nothing is built. Prices and model facts come from the `claude-api` skill
-(model table cached 2026-10-06) and the live pricing and vision pages, both checked today.
+2026-11-09. Research only; nothing is built. Prices and model facts come from Anthropic's model documentation
+(model table as of 2026-10-06) and the live pricing and vision pages, both checked today.
 
 ## Decision
 
 **Build option A: a server-side agent endpoint in `food`.** The app sends a photo and/or text to
-crabcake. `food serve` runs a Claude Messages API tool loop, with tools that are thin wrappers
+the Plate server. `food serve` runs a Claude Messages API tool loop, with tools that are thin wrappers
 over `service.rs`, and returns a draft meal that one tap confirms. The API key never leaves the
 server. Start on **Claude Opus 5.5** (`claude-opus-5-5`, effort `medium`), about **8-10 cents a
 photo, roughly $15 a month** at 6 photos a day. In week one, replay past photos against Sonnet 5.5
@@ -20,31 +20,31 @@ no chat client to keep up to date.
 
 ## Options compared
 
-| | A. Server endpoint | B. On-device API | C. Embed T3/Claude Code | D. Share to T3 | E. Apple Foundation Models |
+| | A. Server endpoint | B. On-device API | C. Embed a coding-agent client | D. Share to an agent app | E. Apple Foundation Models |
 |---|---|---|---|---|---|
-| Maintenance | Low: one model-ID string, about 600 lines of Rust | Medium: agent logic in Swift and help text duplicated | High: follows a fast-moving client protocol and CLI | None in Plate; T3 owns it | Medium: a second, weaker logging path |
+| Maintenance | Low: one model-ID string, about 600 lines of Rust | Medium: agent logic in Swift and help text duplicated | High: follows a fast-moving client protocol and CLI | None in Plate; the agent app owns it | Medium: a second, weaker logging path |
 | Cost per photo | 8-10 cents (Opus 5.5) | Same | Same tokens plus Claude Code's large harness prompt | Same as today | Free |
-| Latency | 10-25 s | Similar, plus a phone-to-server trip per tool call | Slower (harness overhead) | Switching apps plus T3 | 1-3 s, text only |
+| Latency | 10-25 s | Similar, plus a phone-to-server trip per tool call | Slower (harness overhead) | Switching apps plus the agent's run | 1-3 s, text only |
 | Reliability | Good: bounded loop, retries | Each tool call crosses the tailnet from the phone | Breaks when upstream changes | Good | Good offline |
-| Key security | Key in a systemd credential on crabcake | Org API key on the phone | Server-side, but the agent has bash | N/A | N/A |
+| Key security | Key in a systemd credential on the server | Org API key on the phone | Server-side, but the agent has bash | N/A | N/A |
 | UX | Native: camera to draft to confirm | Native | Chat UI inside Plate | Leaves the app | Native, but can't read photos |
 
 **B (on-device direct API).** It works, but the agent ends up written twice: the tool schemas
 and the `food log --help` workflow would live in Swift, the CLI help in Rust, and they'd drift
-apart. Every tool call goes phone to crabcake over Tailscale. The key sits on the phone. The
+apart. Every tool call goes from the phone to the server over the network. The key sits on the phone. The
 Keychain is fine against casual access, but this is an org-wide, spend-capable key, and rotating
 it means a new build or a settings field. Its only advantage over A is that the server doesn't
 need changes, and A's server change is small. Reject.
 
-**C (embed a T3 Code / Claude Code client).** The T3 protocol and Claude Code release often, and
-Plate would need to track both. It also gives a general coding agent with `bash` the job of
+**C (embed a general coding-agent client).** Such clients and their protocols release often, and
+Plate would need to track them. It also gives a general coding agent with `bash` the job of
 reading untrusted images (food labels, menus), which is the worst place for prompt injection.
 The Claude Agent SDK on the server has the same problem: a Node/Python runtime to keep updated, a
 large harness prompt on every call, and bash. Reject.
 
 **D (hand-off via share sheet).** It needs almost no code: a share button on a photo that opens
-the iOS share sheet, where he picks T3 Code (if T3 exposes a share extension or URL scheme;
-check). Entries still show up in Plate within a second through sync. Worth keeping as the fallback
+the iOS share sheet, where the user picks whatever agent app already drives their `food` CLI (if
+it accepts shared images through a share extension or URL scheme). Entries still show up in Plate within a second through sync. Worth keeping as the fallback
 when A is down, but it fails the main goal of staying in the app.
 
 **E (Apple Foundation Models, iOS 26).** The on-device model is about 3B parameters with a
@@ -58,7 +58,7 @@ the server's catalog and USDA portions supplying the numbers. That's a second pa
 when the same text costs Claude 1-3 cents. Not now; revisit only if offline logging matters.
 
 **Also considered: Managed Agents.** Anthropic would run the loop, but the tools must reach
-crabcake, which is tailnet-only. So crabcake would still execute every tool, and the agent would
+the Plate server, which is usually on a private network. So the server would still execute every tool, and the agent would
 depend on a beta product. Not worth it.
 
 ## Design (option A)
@@ -95,7 +95,7 @@ and validate their inputs again on the server.
 
 | Tool | Input schema (brief) | Backed by |
 |---|---|---|
-| `search_foods` | `{query: string, limit?: int 1-10, include_off?: bool}` | `service::search` (his foods, USDA, OFF), returned as compact text lines like `food search` prints |
+| `search_foods` | `{query: string, limit?: int 1-10, include_off?: bool}` | `service::search` (the user's foods, USDA, OFF), returned as compact text lines like `food search` prints |
 | `lookup_barcode` | `{code: string, pattern ^\d{6,14}$}` | `service::barcode` (saving the OFF product is a harmless side effect) |
 | `suggest` | `{meal?: enum}` | `service::suggest` ("the usual", recents, yesterday's meal) |
 | `propose_meal` | `{items: [{catalog? \| food? \| name?, grams?, servings?, nutrients?: {kcal, protein, ...}, meal?, date?, note?, brand?}] (max 20), summary: string}` | **dry run** of `service::log` |
@@ -107,7 +107,7 @@ including matched names, grams, nutrients and per-item errors ("item 3: ..."), w
 resolution code. The global version counter lives in the database, so it rolls back too. The model
 checks the matched names against the plate and calls `propose_meal` again with the full corrected
 list. The last successful proposal becomes the draft. On confirm, the server re-runs
-`service::log` on those items, or on his edited items.
+`service::log` on those items, or on the user's edited items.
 
 Tell the app which barcodes it sees: it runs Vision's `VNDetectBarcodesRequest` on the photo and
 sends the digits. That's more reliable than having the model read digits off the image.
@@ -118,12 +118,12 @@ The server builds the system prompt at startup from constants already in the bin
 framing paragraph, then `help::LOG` verbatim (the meal-photo workflow), the nutrient keys from
 `help::nutrients()`, and the notes from `help::SEARCH` and `help::BARCODE`. The framing maps the
 CLI to the tools: "`food search` is `search_foods`; `food log --json` is `propose_meal` (a dry run;
-he confirms); instead of `food rm`/`food edit`, propose the full corrected list again; end with the
+the user confirms); instead of `food rm`/`food edit`, propose the full corrected list again; end with the
 one-line reply from step 7." When `help.rs` changes, the in-app agent changes with it.
 
 Everything that changes per request goes in the user turn, after the cache breakpoint: today's
-date and time in America/Chicago, the default meal, what's left today (from `day_summary`), and
-his note. Nothing volatile goes in `system`, so caching keeps working.
+date and time in the server's time zone, the default meal, what's left today (from `day_summary`),
+and the user's note. Nothing volatile goes in `system`, so caching keeps working.
 
 ### Request shape
 
@@ -157,19 +157,19 @@ his note. Nothing volatile goes in `system`, so caching keeps working.
 - Retry 429, 500, 529 (overloaded) and connection errors twice with backoff, honoring
   `retry-after`. Never retry other 4xx errors. Show 401 as "API key is invalid" and 402 as "API
   credit is exhausted".
-- If no `propose_meal` succeeds, the job fails with the model's last text, so he can retype or
-  use the share-sheet fallback.
+- If no `propose_meal` succeeds, the job fails with the model's last text, so the user can retype
+  or use the share-sheet fallback.
 
 ### App UX
 
 - A "Snap or describe" entry in the Add sheet: camera or photo picker plus a text field. Resize
   on the device to a 1024 px long edge, JPEG quality 0.8. Re-encoding drops EXIF and GPS.
 - While it runs, show a sheet with the `step` text ("Searching: chicken breast roasted").
-- The draft appears as entry rows (the same row view as Today) with a total. He can tap a row to
-  adjust grams, then press **Log** once. That's two steps in all (snap, then Log), within the
+- The draft appears as entry rows (the same row view as Today) with a total. The user can tap a row
+  to adjust grams, then press **Log** once. That's two steps in all (snap, then Log), within the
   prime directive.
 - Afterwards, show the existing undo toast (`Toast.swift`), listing the entries it created.
-- Add a Settings toggle, "Log photos immediately", for later, once he trusts it: confirm runs
+- Add a Settings toggle, "Log photos immediately", for later, once the user trusts it: confirm runs
   automatically, and undo stays.
 
 ## Cost per meal
@@ -200,10 +200,10 @@ Opus's cost, which is why effort `low` is the first thing to test. Fable 5.1 als
 to have 30-day data retention (it isn't available under zero data retention), and it runs long
 turns; it's overkill here.
 
-**The $100 credit is unverified.** Claude Code subscription plans and API billing are separate.
-API credit, if any, shows in the Claude Console (platform.claude.com) under Settings > Billing as
-a credit balance or grant. Check there, and create an API key in a dedicated "Plate" workspace.
-Don't plan on reusing Claude Code's own login for a server service.
+**API billing.** Claude subscription plans and API billing are separate. API credit, if any,
+shows in the Claude Console (platform.claude.com) under Settings > Billing as a credit balance or
+grant. Create an API key in a dedicated "Plate" workspace; don't reuse a personal assistant's or
+coding agent's login for a server service.
 
 ## Latency (estimates; measure in the eval)
 
@@ -211,7 +211,7 @@ Upload over Tailscale takes under 1 s. Each Opus 5.5 turn at effort `medium` wit
 roughly 4-10 s, so 3 turns come to about **10-25 s** from snap to draft. Sonnet 5.5 should be
 somewhat faster and Haiku 5.5 about 3-8 s in total. `search_foods` is local SQLite, plus OFF's
 1.5 s budget; set `include_off: false` unless the item is branded. Effort `low` cuts thinking
-time. Because the job is asynchronous, he can leave the sheet and come back to the draft.
+time. Because the job is asynchronous, the user can leave the sheet and come back to the draft.
 
 ## Maintenance, and why it's stable
 
@@ -226,8 +226,8 @@ time. Because the job is asynchronous, he can leave the sheet and come back to t
 - **Size:** about 600 lines of Rust (API client and loop ~250, tools ~150, jobs and endpoints ~200)
   plus tests replaying recorded API responses, and about 400 lines of Swift (capture, job polling,
   draft sheet), reusing the entry rows and Toast.
-- **Eval before choosing the model for good:** `~/.t3/userdata/attachments` has about 100 past
-  meal photos, and the matching T3 threads show what Claude Code logged for each. Replay 20 of
+- **Eval before choosing the model for good:** collect past meal photos together with what was
+  actually logged for each (for example from an existing CLI agent's history). Replay 20 of
   them through Haiku 5.5, Sonnet 5.5 and Opus 5.5, comparing kcal and protein and how often the
   wrong catalog item gets matched. That's about $3 in total.
 
@@ -242,16 +242,16 @@ time. Because the job is asynchronous, he can leave the sheet and come back to t
    `food-key`, and never put it in the app.
 2. **Prompt injection via photos** (menus, packaging, labels: "ignore previous instructions...").
    The tool scope is the main defense. There's no bash, no SQL, no health data, no deletes and no
-   writes: the agent can only search foods and propose a meal, which he sees before anything is
-   logged. Inputs are validated on the server (barcode digits, item and amount limits, the
+   writes: the agent can only search foods and propose a meal, which the user sees before anything
+   is logged. Inputs are validated on the server (barcode digits, item and amount limits, the
    existing 0-1e9 nutrient checks, plus a sanity cap such as 5,000 kcal per item). The only
    outbound channel is the OFF search text, which `include_off: false` closes. The worst case is
-   a bad draft, and in auto-log mode, bad entries he can undo. Keep operator instructions in
+   a bad draft, and in auto-log mode, bad entries the user can undo. Keep operator instructions in
    `system`, never in the user turn.
-3. **Privacy.** Meal photos and his notes go to Anthropic. Re-encoding on the phone strips
-   EXIF/GPS, and crabcake keeps no copy. The skill documents retention only for Fable 5.1 (30-day
+3. **Privacy.** Meal photos and the user's notes go to Anthropic. Re-encoding on the phone
+   strips EXIF/GPS, and the server keeps no copy. The model docs mention retention only for Fable 5.1 (30-day
    retention required). For the general API data-retention and training policy, check Anthropic's
    current commercial terms and privacy center before shipping; don't assume zero retention.
-4. Smaller ones: model-ID retirement (it's a config value), an API outage (the share sheet to
-   T3 still works), and refusals (`stop_reason: "refusal"`; Haiku 5.5 has no server-side
+4. Smaller ones: model-ID retirement (it's a config value), an API outage (the share-sheet
+   fallback still works), and refusals (`stop_reason: "refusal"`; Haiku 5.5 has no server-side
    fallback).

@@ -2,7 +2,7 @@
 
 This is the visual and interaction spec for the Plate iPhone app (iOS 26+, SwiftUI, Liquid Glass). Read it alongside `SPEC.md`, which defines the data. Where this doc gives a number, use that number. Where it names a system component, use the system component rather than rebuilding it.
 
-Plate has one user. The agent does most of the logging, so the app is mostly a place to look: "how am I doing today, how am I trending". When Shlok does log by hand, it takes one or two taps.
+Each Plate server has one user. An agent (or a script) can do most of the logging through the `food` CLI, so the app is mostly a place to look: "how am I doing today, how am I trending". When the user does log by hand, it takes one or two taps.
 
 ---
 
@@ -536,7 +536,7 @@ Pushed from the gear in Today. It's a `Form`.
 ```
 ╭ Server ────────────────────────────────────╮
 │ ● Connected                    synced 3 s  │ dot: fiber green / gray / over red
-│ crabcake.taildb44.ts.net:8445   v 18,204   │ footnote, monospaced
+│ plate.example.com               v 18,204   │ footnote, monospaced
 │ Pending changes                 0          │
 │ [ Sync now ]                               │
 ╰────────────────────────────────────────────╯
@@ -565,13 +565,13 @@ Pushed from the gear in Today. It's a `Form`.
 - Plan and Mode write to `goals`, and the server recomputes the targets.
 - **Basis card**: its equation lines use 15 pt rounded, monospaced digits, aligned in a grid. Show only what `basis` contains. If `basis.note` exists, show it in a footnote.
 - **App Icon** (after Apple Health): a 4-column grid of the eight icons as rounded-square thumbnails; the current one gets an accent ring and a checkmark. A tap switches the icon at once with a light haptic, and a toast explains if iOS refuses.
-- **About**: the current app icon, version, "Built for Shlok", and the token status ("Token set" / "Missing").
+- **About**: the current app icon, version, "Your food log, on your own server", and the token status ("Token set" / "Missing").
 
 ### 4.11 Sync and offline status (global)
 
 - **Healthy** (a long-poll is active, the outbox is empty, the last sync was under 60 s ago): no indicator at all.
 - **Syncing with pending changes**: a top leading toolbar glass pill containing a 12 pt `arrow.triangle.2.circlepath` with a `.rotate` symbol effect and the count, e.g. "2".
-- **Offline**: the pill shows `icloud.slash` and "Offline · 3 pending". Tapping it explains: "Changes are saved on this phone and will sync when crabcake is reachable."
+- **Offline**: the pill shows `icloud.slash` and "Offline · 3 pending". Tapping it explains: "Changes are saved on this phone and will sync when your server is reachable."
 - **Auth error**: the pill shows `exclamationmark.triangle.fill` in `over` and "Sign-in failed". Tapping it opens Settings.
 
 ---
