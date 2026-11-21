@@ -1,7 +1,8 @@
 // The workout screen, full screen over the tabs, after LiftLog: each exercise is a compact card with its
 // optional warm-ups and a row of set buttons (reps over target on top, the set's weight underneath), then
 // Add exercise, the totals and notes, with the rest timer docked at the bottom. Every change saves the workout.
-// A finished workout opens here too, for editing.
+// A finished workout opens here too, for editing. Holds and max efforts open the effort sheet (a timer and a
+// count) instead of ticking off with a tap.
 import SwiftUI
 
 struct SessionView: View {
@@ -11,6 +12,7 @@ struct SessionView: View {
     @Environment(\.scenePhase) private var phase
     @State private var center = WorkoutCenter.shared
     @State private var weightEdit: WeightTarget?
+    @State private var effort: EffortTarget?
     @State private var renaming = false
     @State private var name = ""
     @State private var note = ""
@@ -49,8 +51,14 @@ struct SessionView: View {
         .onChange(of: workout?.note) { _, n in if !noteFocused { note = n ?? "" } }
         .sheet(item: $weightEdit) { target in
             WeightEditor(title: target.title, subtitle: target.subtitle, kg: target.kg, stepKg: target.stepKg,
-                         scope: target.scope) { kg, scope in
+                         scope: target.scope, plates: target.plates) { kg, scope in
                 setWeight(kg, target, scope: scope)
+            }
+        }
+        .sheet(item: $effort) { target in
+            EffortSheet(title: target.title, subtitle: target.subtitle, kind: target.kind, target: target.target,
+                        isMax: target.isMax, capS: target.capS, initial: target.initial) { value in
+                center.record(workoutID, exercise: target.exercise, set: target.set, value: value)
             }
         }
         .alert("Rename workout", isPresented: $renaming) {
@@ -76,7 +84,10 @@ struct SessionView: View {
                 ForEach(Array(w.exercises.enumerated()), id: \.offset) { i, e in
                     ExerciseCard(workout: w, index: i, exercise: e, unit: units.weight,
                                  nextSet: next?.exercise == i ? next?.set : nil,
-                                 tap: { set in center.tap(workoutID, exercise: i, set: set) },
+                                 tap: { set in
+                                     if e.kind == .hold || e.sets[set].max { effort = EffortTarget(workout: w, exercise: i, set: set) }
+                                     else { center.tap(workoutID, exercise: i, set: set) }
+                                 },
                                  editWeight: { set in weightEdit = WeightTarget(workout: w, exercise: i, set: set, unit: units.weight) },
                                  change: { change in center.update(workoutID) { change(&$0.exercises[i]) } },
                                  remove: { center.update(workoutID) { _ = $0.exercises.remove(at: i) } },
@@ -133,7 +144,9 @@ struct SessionView: View {
                 .padding(.top, 2)
                 .animation(Motion.smooth, value: w.doneWorkSets)
             if w.isActive && w.allSets.allSatisfy({ !$0.isDone }) {
-                Text("Tap a set when you've done it; tap again for a rep fewer. Hold it for exact reps.")
+                Text(w.exercises.contains { $0.kind == .weight || $0.kind == .bodyweight && !$0.isMaxEffort }
+                     ? "Tap a set when you've done it; tap again for a rep fewer. Hold it for exact reps."
+                     : "Tap a set to time it or count it.")
                     .font(.footnote).foregroundStyle(.secondary)
                     .padding(.top, Space.xs)
             }
@@ -145,9 +158,7 @@ struct SessionView: View {
     private func addExercise(_ w: Workout) -> some View {
         Menu {
             let used = Set(w.exercises.map { $0.name.lowercased() })
-            ForEach(Training.commonExercises.filter { !used.contains($0.lowercased()) }, id: \.self) { name in
-                Button(name) { add(name) }
-            }
+            ExerciseChoices(skipping: used) { add($0) }
             Divider()
             Button { customName = ""; customExercise = true } label: { Label("Other…", systemImage: "character.cursor.ibeam") }
         } label: {
@@ -161,8 +172,13 @@ struct SessionView: View {
 
     /// LiftLog's totals card: weight lifted, time, and the latest weigh-in.
     private func totals(_ w: Workout) -> some View {
-        VStack(spacing: Space.s) {
-            totalRow("Weight lifted", Training.weight(w.volumeKg, units.weight))
+        let kinds = Set(w.exercises.map(\.kind))
+        let reps = w.exercises.filter { $0.kind == .bodyweight }.flatMap(\.workSets).compactMap(\.reps).reduce(0, +)
+        let held = w.exercises.filter { $0.kind == .hold }.flatMap(\.workSets).compactMap(\.reps).reduce(0, +)
+        return VStack(spacing: Space.s) {
+            if kinds.contains(.weight) || w.volumeKg > 0 { totalRow("Weight lifted", Training.weight(w.volumeKg, units.weight)) }
+            if kinds.contains(.bodyweight) { totalRow("Bodyweight reps", "\(reps)") }
+            if kinds.contains(.hold) { totalRow("Time held", Training.clock(held)) }
             TimelineView(.periodic(from: .now, by: w.isActive ? 1 : 3600)) { _ in
                 totalRow("Time", w.allSets.contains(where: \.isDone) || !w.isActive ? Training.clock(w.duration()) : "–")
             }
@@ -282,6 +298,50 @@ struct SessionView: View {
     }
 }
 
+/// The hold or max effort the effort sheet records.
+struct EffortTarget: Identifiable {
+    var id: String { "\(exercise)-\(set)" }
+    var exercise: Int
+    var set: Int
+    var title: String
+    var subtitle: String
+    var kind: ExerciseKind
+    var target: Int
+    var isMax: Bool
+    var capS: Int?
+    var initial: Int?
+
+    init(workout: Workout, exercise: Int, set: Int) {
+        let e = workout.exercises[exercise], s = e.sets[set]
+        let number = (e.workSets.count > 1 ? e.sets.indices.filter { !e.sets[$0].warmup }.firstIndex(of: set) : nil).map { $0 + 1 }
+        self.exercise = exercise
+        self.set = set
+        title = e.name
+        subtitle = s.max ? "Max effort" + (s.capS.map { " in \(Training.clock($0))" } ?? "") : number.map { "Set \($0)" } ?? ""
+        kind = e.kind
+        target = s.target
+        isMax = s.max
+        capS = s.capS
+        initial = s.reps
+    }
+}
+
+/// Exercises to add, by what they're measured in: weights, bodyweight and holds.
+struct ExerciseChoices: View {
+    var skipping: Set<String> = []
+    var pick: (String) -> Void
+
+    var body: some View {
+        Menu("Weights") { names(Training.commonExercises) }
+        Menu("Bodyweight") { names(Training.bodyweightExercises) }
+        Menu("Holds") { names(Training.holdExercises) }
+    }
+
+    @ViewBuilder private func names(_ list: [String]) -> some View {
+        ForEach(list.filter { !skipping.contains($0.lowercased()) }, id: \.self) { name in Button(name) { pick(name) } }
+    }
+}
+
 /// The set whose weight the editor changes, and what it offers to change with it.
 struct WeightTarget: Identifiable {
     var id: String { "\(exercise)-\(set)" }
@@ -292,6 +352,8 @@ struct WeightTarget: Identifiable {
     var kg: Double
     var stepKg: Double
     var scope: Training.WeightScope
+    /// A bar's plates; bodyweight's added load has none.
+    var plates = true
 
     init(workout: Workout, exercise: Int, set: Int, unit: BodyWeightUnit) {
         let e = workout.exercises[exercise]
@@ -301,7 +363,8 @@ struct WeightTarget: Identifiable {
         self.exercise = exercise
         self.set = set
         title = e.name
-        subtitle = s.warmup ? "Warm-up \(number)" : "Set \(number)"
+        subtitle = (s.warmup ? "Warm-up \(number)" : "Set \(number)") + (e.kind == .bodyweight ? " · added weight" : "")
+        plates = e.kind == .weight
         kg = s.weightKg
         stepKg = e.incrementKg.flatMap { $0 > 0 ? $0 : nil } ?? Training.stepKg(unit)
         scope = s.warmup || s.isDone ? .set : .remaining
@@ -360,9 +423,10 @@ private struct ExerciseCard: View {
             }
             LazyVGrid(columns: workColumns, alignment: .leading, spacing: Space.s) {
                 ForEach(indices(warmup: false), id: \.self) { i in
-                    SetButton(workSet: exercise.sets[i], isNext: nextSet == i,
-                              weight: Training.weightValue(exercise.sets[i].weightKg, unit), unit: unit.symbol,
-                              tap: { tap(i) }, editWeight: { editWeight(i) })
+                    let s = exercise.sets[i]
+                    let label = bottomLabel(s)
+                    SetButton(workSet: s, kind: exercise.kind, isNext: nextSet == i, weight: label.value, unit: label.unit,
+                              tap: { tap(i) }, editWeight: exercise.kind == .hold || s.max ? nil : { editWeight(i) })
                         .contextMenu { setMenu(i) }
                 }
             }
@@ -371,12 +435,37 @@ private struct ExerciseCard: View {
         .animation(Motion.smooth, value: exercise.isComplete)
     }
 
-    /// "3×5 · 65 lb · rest 3:00"
+    /// Under a set button: its weight, "BW" or the load added, "hold", or a max effort's limit.
+    private func bottomLabel(_ s: WorkoutSet) -> (value: String, unit: String) {
+        if s.max { return (s.capS.map { "in \(Training.clock($0))" } ?? "max", "") }
+        switch exercise.kind {
+        case .weight: return (Training.weightValue(s.weightKg, unit), unit.symbol)
+        case .bodyweight: return s.weightKg > 0.01 ? ("+" + Training.weightValue(s.weightKg, unit), unit.symbol) : ("BW", "")
+        case .hold: return ("hold", "")
+        }
+    }
+
+    /// "3×5 · 65 lb · rest 3:00", "3×12 · bodyweight · rest 1:30", "3 × 0:30 hold", or "max in 1:00 · best 40".
     private var scheme: String {
         let work = exercise.workSets
         let reps = Set(work.map(\.target))
-        var parts = [reps.count == 1 ? "\(work.count)×\(reps.first!)" : "\(work.count) sets"]
-        if let kg = exercise.workWeightKg { parts.append(Training.weight(kg, unit)) }
+        var parts: [String]
+        if exercise.isMaxEffort {
+            let cap = work.first?.capS
+            parts = ["max" + (cap.map { " in \(Training.clock($0))" } ?? " effort")]
+            if let best = reps.max(), best > 0 { parts.append("best \(Training.amount(best, exercise.kind))") }
+            return parts.joined(separator: " · ")
+        }
+        switch exercise.kind {
+        case .weight:
+            parts = [reps.count == 1 ? "\(work.count)×\(reps.first!)" : "\(work.count) sets"]
+            if let kg = exercise.workWeightKg { parts.append(Training.weight(kg, unit)) }
+        case .bodyweight:
+            parts = [reps.count == 1 ? "\(work.count)×\(reps.first!)" : "\(work.count) sets",
+                     Training.load(exercise.workWeightKg ?? 0, .bodyweight, unit).replacingOccurrences(of: "BW", with: "bodyweight")]
+        case .hold:
+            parts = [reps.count == 1 ? "\(work.count) × \(Training.clock(reps.first!)) hold" : "\(work.count) holds"]
+        }
         parts.append("rest \(Training.clock(exercise.restS))")
         return parts.joined(separator: " · ")
     }
@@ -385,14 +474,20 @@ private struct ExerciseCard: View {
 
     @ViewBuilder private func setMenu(_ i: Int) -> some View {
         let s = exercise.sets[i]
-        Menu("Reps") {
-            ForEach(0...max(s.target + 5, 10), id: \.self) { r in
-                Button { change { $0.sets[i].reps = r; if $0.sets[i].at == nil { $0.sets[i].at = nowMs() } } } label: {
-                    if s.reps == r { Label("\(r)", systemImage: "checkmark") } else { Text("\(r)") }
+        if exercise.kind == .hold || s.max {
+            Button { tap(i) } label: { Label(exercise.kind == .hold ? "Time or enter it" : "Count it", systemImage: "timer") }
+        } else {
+            Menu("Reps") {
+                ForEach(0...max(s.target + 5, 10), id: \.self) { r in
+                    Button { change { $0.sets[i].reps = r; if $0.sets[i].at == nil { $0.sets[i].at = nowMs() } } } label: {
+                        if s.reps == r { Label("\(r)", systemImage: "checkmark") } else { Text("\(r)") }
+                    }
                 }
             }
+            Button { editWeight(i) } label: {
+                Label(exercise.kind == .bodyweight ? "Added weight" : "Weight", systemImage: "scalemass")
+            }
         }
-        Button { editWeight(i) } label: { Label("Weight", systemImage: "scalemass") }
         if s.isDone {
             Button { change { $0.sets[i].reps = nil; $0.sets[i].at = nil } } label: {
                 Label("Not done", systemImage: "arrow.uturn.backward")
@@ -405,25 +500,31 @@ private struct ExerciseCard: View {
         Menu {
             Button { change { e in
                 let last = e.workSets.last
-                e.sets.append(WorkoutSet(weightKg: last?.weightKg ?? e.workWeightKg ?? 0, target: last?.target ?? 5))
+                e.sets.append(WorkoutSet(weightKg: last?.weightKg ?? e.workWeightKg ?? 0, target: last?.target ?? 5,
+                                         max: last?.max ?? false, capS: last?.capS))
             } } label: { Label("Add set", systemImage: "plus.circle") }
+            if !exercise.isMaxEffort {
+                Menu {
+                    let choices = exercise.kind == .hold ? [15, 20, 30, 45, 60, 90] : exercise.kind == .bodyweight ? [5, 8, 10, 12, 15, 20, 25] : [3, 5, 8, 10, 12]
+                    ForEach(choices, id: \.self) { n in
+                        Button(exercise.kind == .hold ? Training.clock(n) : "\(n) reps") {
+                            change { e in for i in e.sets.indices where !e.sets[i].warmup { e.sets[i].target = n } }
+                        }
+                    }
+                } label: { Label(exercise.kind == .hold ? "Time per set" : "Reps per set", systemImage: "number") }
+            }
             Menu {
-                ForEach([3, 5, 8, 10, 12], id: \.self) { reps in
-                    Button("\(reps) reps") { change { e in for i in e.sets.indices where !e.sets[i].warmup { e.sets[i].target = reps } } }
-                }
-            } label: { Label("Reps per set", systemImage: "number") }
-            Menu {
-                ForEach([60, 90, 120, 180, 240, 300], id: \.self) { s in
+                ForEach([30, 45, 60, 90, 120, 180, 240, 300], id: \.self) { s in
                     Button { change { $0.restS = s } } label: {
                         if exercise.restS == s { Label(Training.clock(s), systemImage: "checkmark") } else { Text(Training.clock(s)) }
                     }
                 }
             } label: { Label("Rest", systemImage: "timer") }
-            if exercise.warmupSets.isEmpty {
+            if exercise.kind == .weight && exercise.warmupSets.isEmpty {
                 Button { change { e in e.warmup = true; e.sets = Training.warmups(workKg: e.workWeightKg ?? 0, unit: unit) + e.sets } } label: {
                     Label("Add warm-up sets", systemImage: "flame")
                 }
-            } else if !exercise.warmupSets.contains(where: \.isDone) {
+            } else if !exercise.warmupSets.isEmpty && !exercise.warmupSets.contains(where: \.isDone) {
                 Button { change { e in e.warmup = false; e.sets.removeAll(where: \.warmup) } } label: { Label("Remove warm-ups", systemImage: "flame.slash") }
             }
             Divider()

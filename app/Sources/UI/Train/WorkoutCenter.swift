@@ -38,9 +38,14 @@ final class WorkoutCenter {
         begin(w, stretchFirst: stretchFirst)
     }
 
+    /// Starts the bodyweight test: one max effort of each, aiming at the best so far.
+    func startTest() {
+        begin(Training.testWorkout(history: store.workouts, unit: unit, day: Days.today), stretchFirst: true)
+    }
+
     /// Starts a copy of a past workout, or an empty one.
     func start(copying source: Workout?, name: String = "Workout") {
-        let w = source.map { Training.again($0, day: Days.today) } ?? Workout(day: Days.today, name: name)
+        let w = source.map { Training.again($0, history: store.workouts, day: Days.today) } ?? Workout(day: Days.today, name: name)
         begin(w, stretchFirst: false)
     }
 
@@ -63,8 +68,11 @@ final class WorkoutCenter {
         guard !quietly else { return }
         Haptics.success()
         let minutes = max(1, w.duration() / 60)
-        let volume = Training.weightValue(w.volumeKg, unit)
-        Toasts.shared.show(ToastModel(symbol: "trophy.fill", text: "\(w.name) done · \(minutes) min · \(volume) \(unit.symbol) lifted",
+        let records = w.exercises.flatMap(\.workSets).filter(\.isRecord).count
+        let detail = records > 0 ? "\(records) new best\(records == 1 ? "" : "s")"
+            : w.volumeKg > 0 ? "\(Training.weightValue(w.volumeKg, unit)) \(unit.symbol) lifted"
+            : "\(w.doneWorkSets) sets"
+        Toasts.shared.show(ToastModel(symbol: "trophy.fill", text: "\(w.name) done · \(minutes) min · \(detail)",
                                       action: ToastAction(title: "Cool down") { [weak self] in
                                           self?.stretching = StretchRequest(kind: .coolDown, workoutID: w.id)
                                       }))
@@ -105,6 +113,20 @@ final class WorkoutCenter {
         if !wasDone && after.exercises[exercise].isComplete { Haptics.success() } else { Haptics.light() }
     }
 
+    /// A set's reps (or a hold's seconds) from the hold timer or the max effort sheet; nil makes it not done.
+    func record(_ id: String, exercise: Int, set: Int, value: Int?) {
+        guard let w = store.workout(id: id), w.exercises.indices.contains(exercise),
+              w.exercises[exercise].sets.indices.contains(set) else { return }
+        let wasDone = w.exercises[exercise].sets[set].isDone
+        update(id) { w in
+            w.exercises[exercise].sets[set].reps = value.map { max(0, $0) }
+            w.exercises[exercise].sets[set].at = value == nil ? nil : w.exercises[exercise].sets[set].at ?? nowMs()
+            if !wasDone { skippedRest = nil }
+        }
+        guard value != nil, let after = store.workout(id: id) else { return }
+        if after.exercises[exercise].sets[set].isRecord || after.exercises[exercise].isComplete { Haptics.success() } else { Haptics.light() }
+    }
+
     func skipRest(_ rest: Training.Rest) {
         skippedRest = rest.since
         cancelRestNotification()
@@ -123,11 +145,17 @@ final class WorkoutCenter {
         return (rest, rest.targetS + (addedRest[rest.since] ?? 0))
     }
 
-    /// The bubble the rest is counting toward, as "Squat · 65 lb × 5".
+    /// The bubble the rest is counting toward, as "Squat · 65 lb × 5", "Push-up × 12", "Plank · 0:45" or
+    /// "Sit-up · max in 1:00".
     func nextLabel(_ w: Workout) -> String? {
         guard let next = Training.nextUp(w) else { return nil }
         let e = w.exercises[next.exercise], s = e.sets[next.set]
-        return "\(e.name) · \(Training.weight(s.weightKg, unit)) × \(s.target)"
+        if s.max { return "\(e.name) · max" + (s.capS.map { " in \(Training.clock($0))" } ?? "") }
+        switch e.kind {
+        case .weight: return "\(e.name) · \(Training.weight(s.weightKg, unit)) × \(s.target)"
+        case .bodyweight: return "\(e.name)" + (s.weightKg > 0.01 ? " · +\(Training.weight(s.weightKg, unit))" : "") + " × \(s.target)"
+        case .hold: return "\(e.name) · \(Training.clock(s.target))"
+        }
     }
 
     // MARK: Notifications

@@ -4,7 +4,8 @@
 // daily totals, the demo fixture, and AI logging (config, model, job and draft decoding from Tests/Fixtures,
 // draft editing math, error copy, photo resizing with EXIF and GPS stripped, the speed settings, elapsed_ms and
 // cancelled jobs, the progress timer, and what a hidden job does when it finishes), and training (workout and
-// routine rows and their sync, the A/B rotation, linear progression, warm-ups, the set tap cycle, rest, plates).
+// routine rows and their sync, the A/B rotation, linear progression, warm-ups, the set tap cycle, rest, plates),
+// and bodyweight training (kinds, holds, max efforts, rep progression, the bodyweight test and its progress).
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -1260,6 +1261,94 @@ do {
     check(demo.routines.count == 1 && demo.workouts.values.filter { !$0.isFromHealth }.count == 5 && demo.workouts.count == 7,
           "demo has a routine, five lifts and two Watch workouts")
     check(Training.nextSession(for: demo.routines.values.first!, in: Array(demo.workouts.values)) == 1, "demo: B is next")
+}
+
+// MARK: Bodyweight and holds
+
+do {
+    // Rows: kind, max and cap_s round-trip; a lifting row reads as weights and writes no kind.
+    let json = #"{"name":"Plank","kind":"hold","rest_s":60,"sets":[{"weight_kg":0,"reps":75,"target":60,"max":true,"cap_s":0}]}"#
+    let plank = try! JSONDecoder().decode(WorkoutExercise.self, from: Data(json.utf8))
+    check(plank.kind == .hold && plank.sets[0].max && plank.sets[0].capS == nil && plank.isMaxEffort, "a hold max effort decodes")
+    check(plank.sets[0].isRecord && !plank.sets[0].isMissed, "beating the best is a record, never a miss")
+    let firstTest = try! JSONDecoder().decode(WorkoutSet.self, from: Data(#"{"weight_kg":0,"reps":null,"max":true}"#.utf8))
+    check(firstTest.target == 0 && !firstTest.isRecord, "a first max effort has no best to beat")
+    let again = try! JSONDecoder().decode(WorkoutExercise.self, from: try! JSONEncoder().encode(plank))
+    check(again == plank, "round-trips")
+    let squat = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(WorkoutExercise(name: "Squat"))) as! [String: Any]
+    check(squat["kind"] == nil, "weights write no kind")
+    let hold = try! JSONDecoder().decode(RoutineExercise.self, from: Data(#"{"name":"Plank","kind":"hold","reps":120}"#.utf8))
+    check(hold.reps == 120 && hold.increment == 5 && !hold.warmup, "a routine hold: seconds past 100, +5 s, no warm-ups")
+    check(Training.kind(of: "push-up") == .bodyweight && Training.kind(of: "Plank") == .hold && Training.kind(of: "Squat") == .weight,
+          "kinds from the lists")
+
+    // Progression in reps and seconds.
+    func session(_ ago: Int, _ exercises: [WorkoutExercise]) -> Workout {
+        var w = Workout(day: Days.add(-ago, to: "2026-11-20"), name: "W", startedAt: 1_790_000_000_000 - ago * 86_400_000,
+                        exercises: exercises)
+        w.endedAt = w.startedAt + 1
+        return w
+    }
+    func done(_ name: String, _ kind: ExerciseKind, target: Int, reps: [Int], max: Bool = false) -> WorkoutExercise {
+        WorkoutExercise(name: name, kind: kind, sets: reps.map { WorkoutSet(weightKg: 0, target: target, reps: $0, at: 1, max: max) })
+    }
+    let pushups = RoutineExercise(name: "Push-up", kind: .bodyweight, reps: 8, increment: 1)
+    check(Training.plannedTarget(pushups, history: []) == 8, "no history: the routine's reps")
+    let test = session(10, [done("Push-up", .bodyweight, target: 0, reps: [20], max: true),
+                            done("Plank", .hold, target: 0, reps: [62], max: true)])
+    check(Training.plannedTarget(pushups, history: [test]) == 12, "after a test: 60% of the best")
+    let plank30 = RoutineExercise(name: "Plank", kind: .hold, reps: 30, increment: 5)
+    check(Training.plannedTarget(plank30, history: [test]) == 35, "a hold starts at 60% to 5 s")
+    let good = session(5, [done("Push-up", .bodyweight, target: 12, reps: [12, 12, 12])])
+    check(Training.plannedTarget(pushups, history: [test, good]) == 13, "every set hit: a rep more")
+    let short = session(3, [done("Push-up", .bodyweight, target: 13, reps: [13, 13, 10])])
+    check(Training.plannedTarget(pushups, history: [test, good, short]) == 13, "a missed set: the same again")
+    let planned = Training.planned(pushups, history: [test, good], unit: .lb)
+    check(planned.kind == .bodyweight && planned.sets.count == 3 && planned.warmupSets.isEmpty && planned.sets.allSatisfy { $0.target == 13 },
+          "planned bodyweight sets, no warm-ups")
+    check(Training.lastPerformance(of: "Push-up", in: [test]) == nil, "a max effort isn't a lifting session to progress from")
+
+    // The test aims at the best so far, and the bests show as progress.
+    let next = Training.testWorkout(history: [test, good], unit: .lb, day: "2026-11-20")
+    check(next.name == Training.testName && next.exercises.count == Training.baseline.count, "the test")
+    check(next.exercises[0].sets[0].target == 20 && next.exercises[0].sets[0].max, "push-ups: beat 20")
+    check(next.exercises[1].sets[0].capS == 60 && next.exercises[1].sets[0].target == 0, "sit-ups in a minute, no best yet")
+    check(Training.lastTest(in: [test, good])?.id == test.id, "the last test")
+    let retest = session(1, [done("Push-up", .bodyweight, target: 20, reps: [26], max: true),
+                             done("Plank", .hold, target: 62, reps: [58], max: true)])
+    let progress = Training.progress(in: [retest, good, test, short])
+    check(progress.map(\.name) == ["Push-up", "Plank"], "the test's order")
+    check(progress[0].points.map(\.value) == [20, 26] && progress[0].change == 6 && progress[0].bestValue == 26,
+          "tested: only the tests count, not the training sets")
+    check(progress[1].change == -4 && progress[1].baseline.value == 62, "a hold can go down")
+    check(retest.exercises[0].sets[0].isRecord && !retest.exercises[1].sets[0].isRecord, "records")
+    let untested = Training.progress(in: [good, short])
+    check(untested.first?.points.map(\.value) == [12, 13] && untested.first?.isTested == false, "untested: each session's best set")
+    check(Training.amount(75, .hold) == "1:15" && Training.load(0, .bodyweight, .lb) == "BW", "formatting")
+    check(Training.adding("Plank", history: [], unit: .lb).sets.allSatisfy { $0.target == 30 && $0.weightKg == 0 },
+          "adding a hold: 30 s sets")
+
+    // Only comparable history counts.
+    let legacy = session(4, [WorkoutExercise(name: "Plank", sets: [WorkoutSet(weightKg: 0, target: 5, reps: 5, at: 1)])])
+    check(Training.plannedTarget(plank30, history: [legacy]) == 30, "a plank once logged as weights doesn't plan a 5 s hold")
+    let longer = session(2, [WorkoutExercise(name: "Sit-up", kind: .bodyweight,
+                                             sets: [WorkoutSet(weightKg: 0, target: 0, reps: 70, at: 1, max: true, capS: 120)])])
+    check(Training.testWorkout(history: [longer, good], unit: .lb, day: "2026-11-20").exercises[1].sets[0].target == 0,
+          "a two-minute effort isn't the one-minute test's mark")
+    check(Training.testWorkout(history: [test, good], unit: .lb, day: "2026-11-20").exercises[0].sets[0].target == 20,
+          "a training set isn't the test's mark")
+    let ladder = session(1, [WorkoutExercise(name: "Push-up", kind: .bodyweight,
+                                             sets: [10, 10, 15].map { WorkoutSet(weightKg: 0, target: $0, reps: $0, at: 1) })])
+    check(Training.plannedTarget(pushups, history: [ladder]) == 16, "every set at its own target is a success")
+    let mixed = session(1, [WorkoutExercise(name: "Push-up", kind: .bodyweight,
+                                            sets: [WorkoutSet(weightKg: 0, target: 20, reps: 22, at: 1, max: true),
+                                                   WorkoutSet(weightKg: 0, target: 25, reps: 25, at: 2)])])
+    check(Training.progress(in: [test, mixed]).first?.latest.value == 22, "a test's point is its max efforts")
+    let asReps = session(1, [done("Plank", .bodyweight, target: 5, reps: [5])])
+    check(Training.progress(in: [test, asReps]).filter { $0.name == "Plank" }.map(\.kind).sorted { $0.rawValue < $1.rawValue } == [.bodyweight, .hold],
+          "the same name in seconds and in reps is two trends")
+    let repeated = Training.again(test, history: [test], day: "2026-11-20")
+    check(repeated.exercises[0].sets[0].target == 20 && repeated.exercises[0].sets[0].reps == nil, "Again aims at the best so far")
 }
 
 print("\(checks - failures)/\(checks) checks passed")

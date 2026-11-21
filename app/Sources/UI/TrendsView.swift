@@ -1,6 +1,6 @@
 // DESIGN 4.6 Trends: a ScrollView of chart cards under a glass toolbar with the 7D / 30D / 90D range
-// picker. Calories, macros, protein (with the streak), weight trend, activity, the weakest nutrients and
-// the nutrient map. `Router.trendsFocus` (set by Today's health tiles) scrolls to the matching card.
+// picker. Calories, macros, protein (with the streak), weight trend, activity, bodyweight test progress,
+// the weakest nutrients and the nutrient map. `Router.trendsFocus` (set by Today's health tiles) scrolls to the matching card.
 //
 // Debug: -PlateRange 7|30|90, -PlateTrendsFocus <card id>, -PlateTrendDetail <kind>, -PlateNutrient <key>.
 import Charts
@@ -47,6 +47,8 @@ struct TrendsView: View {
                             WeightCard(data: data).id("weight")
                             ActivityCard(data: data, mode: $activity).id("activity")
                         }
+                        let lifts = Training.progress(in: store.workouts)
+                        if !lifts.isEmpty { BodyweightCard(progress: lifts).id("bodyweight") }
                         WeakestCard(data: data) { pick = NutrientPick(key: $0) }.id("nutrients")
                         if range != .week {
                             NutrientMapCard(data: data) { pick = NutrientPick(key: $0) }

@@ -1,5 +1,6 @@
 // Routines: pick the one Today's Up next follows, add a built-in program or a blank one, and edit sessions and
-// exercises (sets × reps, rest, the jump after a good session, warm-ups, a first weight).
+// exercises (weights, bodyweight or a hold; sets × reps or seconds, rest, the jump after a good session,
+// warm-ups, a first weight, max effort).
 import SwiftUI
 
 struct RoutinesSheet: View {
@@ -96,7 +97,7 @@ struct RoutineEditView: View {
                     .onDelete { routine.sessions[s].exercises.remove(atOffsets: $0) }
                     .onMove { routine.sessions[s].exercises.move(fromOffsets: $0, toOffset: $1) }
                     Menu {
-                        ForEach(Training.commonExercises, id: \.self) { name in Button(name) { addExercise(name, to: s) } }
+                        ExerciseChoices { addExercise($0, to: s) }
                         Divider()
                         Button("Other…") { newName = ""; addingTo = s }
                     } label: {
@@ -148,11 +149,20 @@ struct RoutineEditView: View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(e.name)
-                Text("rest \(Training.clock(e.restS)) · +\(Training.weight(e.incrementKg, units.weight))\(e.warmup ? " · warm-ups" : "")")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(detail(e)).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Text("\(e.sets)×\(e.reps)").monospacedDigit().foregroundStyle(.secondary)
+            Text(e.max ? "\(e.sets)×max" : "\(e.sets)×\(Training.amount(e.reps, e.kind))").monospacedDigit().foregroundStyle(.secondary)
+        }
+    }
+
+    /// "rest 3:00 · +5 lb · warm-ups", "bodyweight · rest 1:30 · +1 rep", "hold · rest 1:00 · +5 s"
+    private func detail(_ e: RoutineExercise) -> String {
+        let rest = "rest \(Training.clock(e.restS))"
+        switch e.kind {
+        case .weight: return "\(rest) · +\(Training.weight(e.incrementKg, units.weight))\(e.warmup ? " · warm-ups" : "")"
+        case .bodyweight: return "bodyweight · \(rest)" + (e.max ? " · max effort" : " · +\(e.increment) rep\(e.increment == 1 ? "" : "s")")
+        case .hold: return "hold · \(rest)" + (e.max ? " · max effort" : " · +\(e.increment) s")
         }
     }
 
@@ -160,8 +170,15 @@ struct RoutineEditView: View {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, routine.sessions.indices.contains(session) else { return }
         let lower = trimmed.lowercased()
-        let jumps = lower.contains("deadlift") && !lower.contains("romanian") ? 2.0 : 1.0
-        routine.sessions[session].exercises.append(RoutineExercise(name: trimmed, incrementKg: Training.stepKg(units.weight) * jumps))
+        switch Training.kind(of: trimmed, history: store.workouts) {
+        case .weight:
+            let jumps = lower.contains("deadlift") && !lower.contains("romanian") ? 2.0 : 1.0
+            routine.sessions[session].exercises.append(RoutineExercise(name: trimmed, incrementKg: Training.stepKg(units.weight) * jumps))
+        case .bodyweight:
+            routine.sessions[session].exercises.append(RoutineExercise(name: trimmed, kind: .bodyweight, reps: 10, increment: 1))
+        case .hold:
+            routine.sessions[session].exercises.append(RoutineExercise(name: trimmed, kind: .hold, reps: 30, increment: 5, restS: 60))
+        }
     }
 }
 
@@ -176,39 +193,94 @@ struct RoutineExerciseEditor: View {
         Form {
             Section {
                 TextField("Exercise", text: $exercise.name)
-                Stepper("\(exercise.sets) set\(exercise.sets == 1 ? "" : "s")", value: $exercise.sets, in: 1...10)
-                Stepper("\(exercise.reps) rep\(exercise.reps == 1 ? "" : "s") per set", value: $exercise.reps, in: 1...30)
-                Toggle("Warm-up sets", isOn: $exercise.warmup).tint(Palette.accent)
+                Picker("Measured in", selection: Binding(get: { exercise.kind }, set: { kind in
+                    exercise.kind = kind
+                    if kind != .weight { exercise.warmup = false }
+                    if kind == .hold { exercise.capS = nil }
+                    if kind == .hold && exercise.reps < 10 { exercise.reps = 30; exercise.increment = 5 }
+                })) {
+                    ForEach(ExerciseKind.allCases) { Text($0.title).tag($0) }
+                }
             } footer: {
-                Text("Warm-ups are the empty bar twice for 5, then about 40%, 60% and 80% of the work weight.")
+                if exercise.kind == .hold { Text("Seconds held, like a plank.") }
+                else if exercise.kind == .bodyweight { Text("Reps of your own weight. You can add weight to a set during the workout.") }
+            }
+            if exercise.kind == .weight {
+                Section {
+                    Stepper("\(exercise.sets) set\(exercise.sets == 1 ? "" : "s")", value: $exercise.sets, in: 1...10)
+                    Stepper("\(exercise.reps) rep\(exercise.reps == 1 ? "" : "s") per set", value: $exercise.reps, in: 1...30)
+                    Toggle("Warm-up sets", isOn: $exercise.warmup).tint(Palette.accent)
+                } footer: {
+                    Text("Warm-ups are the empty bar twice for 5, then about 40%, 60% and 80% of the work weight.")
+                }
+            } else {
+                bodyweight
             }
             Section {
                 Picker("Rest", selection: $exercise.restS) {
-                    ForEach([60, 90, 120, 150, 180, 240, 300], id: \.self) { s in Text(Training.clock(s)).tag(s) }
+                    ForEach([30, 45, 60, 90, 120, 150, 180, 240, 300], id: \.self) { s in Text(Training.clock(s)).tag(s) }
                 }
-                Stepper(value: Binding(get: { unit.fromKg(exercise.incrementKg) },
-                                       set: { exercise.incrementKg = unit.toKg(max(0, $0)) }),
-                        in: 0...50, step: unit == .lb ? 2.5 : 1.25) {
-                    LabeledContent("Add after a good session", value: Training.weight(exercise.incrementKg, unit))
+                if exercise.kind == .weight {
+                    Stepper(value: Binding(get: { unit.fromKg(exercise.incrementKg) },
+                                           set: { exercise.incrementKg = unit.toKg(max(0, $0)) }),
+                            in: 0...50, step: unit == .lb ? 2.5 : 1.25) {
+                        LabeledContent("Add after a good session", value: Training.weight(exercise.incrementKg, unit))
+                    }
+                } else if !exercise.max {
+                    Stepper(value: $exercise.increment, in: 0...(exercise.kind == .hold ? 60 : 10), step: exercise.kind == .hold ? 5 : 1) {
+                        LabeledContent("Add after a good session",
+                                       value: exercise.kind == .hold ? "\(exercise.increment) s" : "\(exercise.increment) rep\(exercise.increment == 1 ? "" : "s")")
+                    }
                 }
             } footer: {
-                Text("A missed set rests 2 minutes longer, and the next session repeats the weight.")
+                Text(exercise.kind == .weight ? "A missed set rests 2 minutes longer, and the next session repeats the weight."
+                     : "A missed set rests 2 minutes longer, and the next session repeats the same number.")
             }
-            Section {
-                HStack {
-                    TextField("Empty bar", text: $startText)
-                        .keyboardType(.decimalPad)
-                        .onChange(of: startText) { _, t in exercise.weightKg = Fmt.parse(t).map(unit.toKg) }
-                    Text(unit.symbol).foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("First weight")
-            } footer: {
-                Text("Used until you've done this exercise once; after that each session follows from the last.")
-            }
+            if exercise.kind == .weight { firstWeight }
         }
         .navigationTitle(exercise.name)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { startText = exercise.weightKg.map { Training.weightValue($0, unit) } ?? "" }
+    }
+
+    /// Sets, reps (or seconds) per set, and max effort, for a bodyweight exercise or a hold.
+    @ViewBuilder private var bodyweight: some View {
+        let hold = exercise.kind == .hold
+        Section {
+            Stepper("\(exercise.sets) set\(exercise.sets == 1 ? "" : "s")", value: $exercise.sets, in: 1...10)
+            Toggle("Max effort", isOn: $exercise.max).tint(Palette.accent)
+            if exercise.max {
+                if !hold {
+                    Picker("Time limit", selection: Binding(get: { exercise.capS ?? 0 }, set: { exercise.capS = $0 > 0 ? $0 : nil })) {
+                        Text("None").tag(0)
+                        ForEach([30, 60, 120], id: \.self) { s in Text(Training.clock(s)).tag(s) }
+                    }
+                }
+            } else if hold {
+                Stepper(value: $exercise.reps, in: 5...600, step: 5) {
+                    LabeledContent("Hold each set", value: Training.clock(exercise.reps))
+                }
+            } else {
+                Stepper("\(exercise.reps) rep\(exercise.reps == 1 ? "" : "s") per set", value: $exercise.reps, in: 1...100)
+            }
+        } footer: {
+            Text(exercise.max ? "As many as you can each set, aiming at your best so far. Max efforts are what Trends charts."
+                 : "Until you've done it once, the first session starts at 60% of your best max effort, if you have one.")
+        }
+    }
+
+    private var firstWeight: some View {
+        Section {
+            HStack {
+                TextField("Empty bar", text: $startText)
+                    .keyboardType(.decimalPad)
+                    .onChange(of: startText) { _, t in exercise.weightKg = Fmt.parse(t).map(unit.toKg) }
+                Text(unit.symbol).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("First weight")
+        } footer: {
+            Text("Used until you've done this exercise once; after that each session follows from the last.")
+        }
     }
 }

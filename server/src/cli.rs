@@ -349,6 +349,25 @@ fn workout_command(args: &Args, json_out: bool) -> Result<(), String> {
             let reply = call(json!({"cmd": "workout-add", "workout": stdin_json()?}))?;
             print!("saved {}", workout_text(&reply["workout"]));
         }
+        Some("progress") => {
+            let (from, to) = match args.get("date") {
+                Some(day) => (Some(day), Some(day)),
+                None => (Some(args.get("from").unwrap_or("2000-01-01")), args.get("to")),
+            };
+            let reply = call(json!({"cmd": "workouts", "from": from, "to": to}))?;
+            let names: Vec<String> = args.positional[1..].iter().map(|n| n.trim().to_lowercase()).collect();
+            let mut progress = bodyweight_progress(reply["workouts"].as_array().map(Vec::as_slice).unwrap_or_default());
+            if !names.is_empty() {
+                progress.retain(|p| names.contains(&p["name"].as_str().unwrap_or("").to_lowercase()));
+            }
+            let last_test = last_test_day(reply["workouts"].as_array().map(Vec::as_slice).unwrap_or_default());
+            if json_out {
+                print_json(&json!({"exercises": progress, "last_test": last_test,
+                                   "next_test": last_test.as_deref().and_then(|d| time::add_days(d, TEST_EVERY_DAYS))}));
+                return Ok(());
+            }
+            print!("{}", progress_text(&progress, last_test.as_deref()));
+        }
         Some("rm") => {
             if args.positional.len() < 2 { return Err(args.usage("food workout rm needs one or more workout ids")) }
             let reply = call(json!({"cmd": "rm", "table": "workouts", "ids": &args.positional[1..]}))?;
@@ -358,7 +377,7 @@ fn workout_command(args: &Args, json_out: bool) -> Result<(), String> {
                 }
             }
         }
-        Some(other) => return Err(args.usage(format!("unknown workout command {other:?}; use list, add or rm"))),
+        Some(other) => return Err(args.usage(format!("unknown workout command {other:?}; use list, add, progress or rm"))),
     }
     Ok(())
 }
@@ -382,21 +401,150 @@ fn workout_text(w: &Value) -> String {
     }
     out.push('\n');
     for exercise in w["exercises"].as_array().cloned().unwrap_or_default() {
-        let mut groups: Vec<(f64, Vec<String>)> = Vec::new();
+        let kind = exercise["kind"].as_str().unwrap_or("weight");
+        let mut groups: Vec<(f64, bool, Vec<String>)> = Vec::new();
         for set in exercise["sets"].as_array().cloned().unwrap_or_default() {
             let Some(reps) = set["reps"].as_f64() else { continue };
             let kg = set["weight_kg"].as_f64().unwrap_or(0.0);
+            let max = set["max"] == true;
+            let mut shown = amount_text(reps, kind);
+            if max {
+                if let Some(cap) = set["cap_s"].as_f64().filter(|c| *c > 0.0) { shown.push_str(&format!(" in {}", clock(cap))); }
+                match set["target"].as_f64().filter(|t| *t > 0.0) {
+                    Some(best) if reps > best => shown.push_str(&format!(" (new best; was {})", amount_text(best, kind))),
+                    Some(best) => shown.push_str(&format!(" (best {})", amount_text(best, kind))),
+                    None => shown.push_str(" (baseline)"),
+                }
+            }
             match groups.last_mut() {
-                Some((last, list)) if (*last - kg).abs() < 0.01 => list.push(crate::store::trim_number(reps)),
-                _ => groups.push((kg, vec![crate::store::trim_number(reps)])),
+                Some((last, was_max, list)) if (*last - kg).abs() < 0.01 && *was_max == max => list.push(shown),
+                _ => groups.push((kg, max, vec![shown])),
             }
         }
         let sets: Vec<String> = groups.iter()
-            .map(|(kg, reps)| format!("{} kg ({} lb) x {}", crate::store::trim_number((kg * 10.0).round() / 10.0),
-                                      crate::store::trim_number((kg / 0.45359237).round()), reps.join(", ")))
+            .map(|(kg, max, reps)| {
+                let load = format!("{} kg ({} lb)", crate::store::trim_number((kg * 10.0).round() / 10.0),
+                                   crate::store::trim_number((kg / 0.45359237).round()));
+                let label = match kind {
+                    _ if *max => "max".to_string(),
+                    "hold" => "hold".to_string(),
+                    "bodyweight" if *kg > 0.01 => format!("bodyweight +{load}"),
+                    "bodyweight" => "bodyweight".to_string(),
+                    _ => load,
+                };
+                format!("{label} x {}", reps.join(", "))
+            })
             .collect();
         let name = exercise["name"].as_str().unwrap_or("?");
         out.push_str(&format!("  {name:<18} {}\n", if sets.is_empty() { "not started".to_string() } else { sets.join(" · ") }));
+    }
+    out
+}
+
+/// Reps as a number; a hold's seconds as "1:05".
+fn amount_text(n: f64, kind: &str) -> String {
+    if kind == "hold" { clock(n) } else { crate::store::trim_number(n) }
+}
+
+fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0).round() as i64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// How long until the bodyweight test is worth taking again (the app's Training.testEveryDays).
+const TEST_EVERY_DAYS: i64 = 28;
+/// The bodyweight test's exercises, in the app's order (Training.baseline).
+const TEST_ORDER: &[&str] = &["push-up", "sit-up", "air squat", "plank"];
+
+fn live_lifts(workouts: &[Value]) -> Vec<&Value> {
+    let mut list: Vec<&Value> = workouts.iter().filter(|w| w["deleted"] != true && w["source"] != "health").collect();
+    list.sort_by_key(|w| w["started_at"].as_i64().unwrap_or(0));
+    list
+}
+
+fn work_sets(exercise: &Value) -> Vec<Value> {
+    exercise["sets"].as_array().cloned().unwrap_or_default().into_iter().filter(|s| s["warmup"] != true).collect()
+}
+
+/// The day of the newest workout with a max effort done.
+fn last_test_day(workouts: &[Value]) -> Option<String> {
+    live_lifts(workouts).into_iter().rev()
+        .find(|w| w["exercises"].as_array().is_some_and(|list| list.iter().any(|e| {
+            work_sets(e).iter().any(|s| s["max"] == true && s["reps"].is_number())
+        })))
+        .and_then(|w| w["day"].as_str().map(str::to_string))
+}
+
+/// Bodyweight exercises and holds over time, as the app's Trends card shows them (Training.progress): each
+/// session's best set, oldest first, and once an exercise has max efforts (the bodyweight test), only those.
+fn bodyweight_progress(workouts: &[Value]) -> Vec<Value> {
+    type Point = (String, f64, bool); // day, value, a max effort
+    let mut by_name: Vec<(String, String, String, Vec<Point>)> = Vec::new(); // key, name, kind, points
+    for w in live_lifts(workouts) {
+        let day = w["day"].as_str().unwrap_or("").to_string();
+        let mut seen: Vec<(String, Point)> = Vec::new();
+        for e in w["exercises"].as_array().cloned().unwrap_or_default() {
+            let kind = e["kind"].as_str().unwrap_or("weight");
+            if kind != "bodyweight" && kind != "hold" { continue }
+            let done: Vec<Value> = work_sets(&e).into_iter().filter(|s| s["reps"].is_number()).collect();
+            let test = done.iter().any(|s| s["max"] == true);
+            // A test's point is its max efforts, not a regular set alongside them.
+            let Some(top) = done.iter().filter(|s| s["max"] == true || !test).filter_map(|s| s["reps"].as_f64()).reduce(f64::max)
+            else { continue };
+            let name = e["name"].as_str().unwrap_or("?").trim().to_string();
+            let key = format!("{kind}:{}", name.to_lowercase());
+            let point = (day.clone(), top, test);
+            match seen.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, old)) => {
+                    if (old.2 && !point.2) || (old.2 == point.2 && old.1 >= point.1) { continue }
+                    *old = point;
+                }
+                None => seen.push((key.clone(), point)),
+            }
+            if !by_name.iter().any(|(k, ..)| *k == key) { by_name.push((key, name, kind.to_string(), Vec::new())); }
+        }
+        for (key, point) in seen {
+            if let Some(entry) = by_name.iter_mut().find(|(k, ..)| *k == key) { entry.3.push(point) }
+        }
+    }
+    by_name.sort_by(|a, b| {
+        let rank = |name: &str| TEST_ORDER.iter().position(|t| *t == name.to_lowercase()).unwrap_or(usize::MAX);
+        rank(&a.1).cmp(&rank(&b.1)).then_with(|| a.0.cmp(&b.0))
+    });
+    by_name.into_iter().filter_map(|(_, name, kind, points)| {
+        let tested = points.iter().any(|p| p.2);
+        let points: Vec<_> = points.into_iter().filter(|p| p.2 || !tested).collect();
+        let (first, last) = (points.first()?, points.last()?);
+        let best = points.iter().map(|p| p.1).fold(f64::MIN, f64::max);
+        Some(json!({
+            "name": name, "kind": kind, "tested": tested, "best": best, "change": last.1 - first.1,
+            "baseline": {"day": first.0, "value": first.1}, "latest": {"day": last.0, "value": last.1},
+            "points": points.iter().map(|p| json!({"day": p.0, "value": p.1, "test": p.2})).collect::<Vec<_>>(),
+        }))
+    }).collect()
+}
+
+fn progress_text(progress: &[Value], last_test: Option<&str>) -> String {
+    let mut out = match last_test {
+        Some(day) => format!("bodyweight progress: max efforts, baseline to latest; last test {day}, next due {}\n",
+                             time::add_days(day, TEST_EVERY_DAYS).unwrap_or_default()),
+        None => "bodyweight progress: no test yet (each session's best set); the app's Bodyweight test sets a baseline\n".to_string(),
+    };
+    if progress.is_empty() {
+        out.push_str("  no bodyweight exercises or holds done yet\n");
+    }
+    for p in progress {
+        let kind = p["kind"].as_str().unwrap_or("bodyweight");
+        let unit = if kind == "hold" { "" } else { " reps" };
+        let value = |v: &Value| amount_text(v.as_f64().unwrap_or(0.0), kind);
+        let change = p["change"].as_f64().unwrap_or(0.0);
+        let sign = if change > 0.0 { "+" } else if change < 0.0 { "-" } else { "±" };
+        let points = p["points"].as_array().cloned().unwrap_or_default();
+        let history: Vec<String> = points.iter().map(|x| format!("{} {}", x["day"].as_str().unwrap_or(""), value(&x["value"]))).collect();
+        out.push_str(&format!("  {:<14} {} -> {}{unit}  {sign}{}  best {}  ({} {}: {})\n",
+            p["name"].as_str().unwrap_or("?"), value(&p["baseline"]["value"]), value(&p["latest"]["value"]),
+            amount_text(change.abs(), kind), value(&p["best"]), points.len(),
+            if p["tested"] == true { if points.len() == 1 { "test" } else { "tests" } } else { "sessions" }, history.join(", ")));
     }
     out
 }
@@ -1149,6 +1297,44 @@ fn format_report(r: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bodyweight_progress_and_text() {
+        let set = |reps: i64, target: i64, max: bool| json!({"weight_kg": 0, "reps": reps, "target": target, "max": max});
+        let w = |day: &str, at: i64, exercises: Value| json!({"day": day, "started_at": at, "name": "W", "exercises": exercises});
+        let workouts = vec![
+            w("2026-11-20", 3, json!([{"name": "Push-up", "kind": "bodyweight", "sets": [set(26, 20, true)]},
+                                      {"name": "Plank", "kind": "hold", "sets": [set(58, 62, true)]}])),
+            w("2026-11-01", 1, json!([{"name": "Push-up", "kind": "bodyweight", "sets": [set(20, 0, true)]},
+                                      {"name": "Plank", "kind": "hold", "sets": [set(62, 0, true)]},
+                                      {"name": "Squat", "sets": [{"weight_kg": 60, "reps": 5, "target": 5}]}])),
+            w("2026-11-05", 2, json!([{"name": "Push-up", "kind": "bodyweight", "sets": [set(12, 12, false), set(12, 12, false)]},
+                                      {"name": "Plank", "kind": "hold", "sets": [set(50, 0, true), set(90, 90, false)]},
+                                      {"name": "Lunge", "kind": "bodyweight", "sets": [set(10, 10, false)]}])),
+            json!({"day": "2026-11-06", "source": "health", "started_at": 4, "exercises": []}),
+        ];
+        let p = bodyweight_progress(&workouts);
+        let names: Vec<&str> = p.iter().map(|x| x["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Push-up", "Plank", "Lunge"], "the test's order, then the rest; no barbell lifts");
+        assert_eq!(p[0]["points"].as_array().unwrap().len(), 2, "tested: the training sets don't count");
+        assert_eq!((p[0]["baseline"]["value"].as_f64(), p[0]["latest"]["value"].as_f64(), p[0]["change"].as_f64()),
+                   (Some(20.0), Some(26.0), Some(6.0)));
+        assert_eq!(p[1]["change"], json!(-4.0));
+        assert_eq!(p[1]["points"][1]["value"], json!(50.0), "a test's point is its max efforts, not the 90 s set beside them");
+        let mixed = vec![w("2026-11-02", 1, json!([{"name": "Plank", "kind": "bodyweight", "sets": [set(5, 5, false)]}])),
+                         workouts[1].clone()];
+        assert_eq!(bodyweight_progress(&mixed).len(), 3, "a Plank in reps and a Plank in seconds are two trends");
+        assert_eq!((p[2]["tested"].clone(), p[2]["best"].clone()), (json!(false), json!(10.0)));
+        assert_eq!(last_test_day(&workouts).as_deref(), Some("2026-11-20"));
+        let text = progress_text(&p, Some("2026-11-20"));
+        assert!(text.contains("next due 2026-12-18"), "{text}");
+        assert!(text.contains("Plank          1:02 -> 0:58  -0:04  best 1:02"), "{text}");
+        assert!(text.contains("Push-up        20 -> 26 reps  +6"), "{text}");
+        let shown = workout_text(&workouts[0]);
+        assert!(shown.contains("max x 26 (new best; was 20)") && shown.contains("max x 0:58 (best 1:02)"), "{shown}");
+        let training = workout_text(&workouts[2]);
+        assert!(training.contains("bodyweight x 12, 12"), "{training}");
+    }
 
     #[test]
     fn flags_parse() {

@@ -67,10 +67,10 @@ struct WorkoutRow: View {
                 if groups.isEmpty { Text("No sets").font(.subheadline).foregroundStyle(.tertiary) }
                 ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
                     HStack(spacing: 4) {
-                        Text(Training.weight(group.weightKg, units.weight))
+                        Text(label(exercise, group.weightKg))
                             .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
                             .padding(.trailing, 4)
-                        ForEach(Array(group.sets.enumerated()), id: \.offset) { _, s in SetPill(workSet: s) }
+                        ForEach(Array(group.sets.enumerated()), id: \.offset) { _, s in SetPill(workSet: s, kind: exercise.kind) }
                     }
                 }
             }
@@ -79,9 +79,16 @@ struct WorkoutRow: View {
         .accessibilityLabel(accessibility(exercise))
     }
 
+    /// "65 lb", "BW", "hold", or "max" for a max effort.
+    private func label(_ e: WorkoutExercise, _ kg: Double) -> String {
+        e.isMaxEffort ? "max" : Training.load(kg, e.kind, units.weight)
+    }
+
     private func accessibility(_ e: WorkoutExercise) -> String {
         let sets = Training.groups(e.workSets).map { g in
-            "\(Training.weight(g.weightKg, units.weight)): " + g.sets.map { s in s.reps.map { "\($0)" } ?? "not done" }.joined(separator: ", ")
+            "\(label(e, g.weightKg)): " + g.sets.map { s in
+                s.reps.map { Training.amount($0, e.kind) + (s.isRecord ? ", new best" : "") } ?? "not done"
+            }.joined(separator: ", ")
         }
         return ([e.name] + sets).joined(separator: ". ")
     }

@@ -4,6 +4,17 @@
 // and unknown fields round-trip through `extra`, as for the food rows.
 import Foundation
 
+/// How an exercise is measured: a loaded bar (the default), your body weight for reps (push-ups, with
+/// `weight_kg` as any load added), or a hold for time (a plank, where a set's `target` and `reps` are seconds).
+enum ExerciseKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case weight, bodyweight, hold
+    var id: String { rawValue }
+    var title: String {
+        switch self { case .weight: "Weights"; case .bodyweight: "Bodyweight"; case .hold: "Hold" }
+    }
+    init(json: String?) { self = json.flatMap(ExerciseKind.init(rawValue:)) ?? .weight }
+}
+
 struct WorkoutSet: Codable, Hashable, Sendable {
     var weightKg: Double
     /// nil until the set is done. Fewer than `target` is a missed set.
@@ -12,20 +23,29 @@ struct WorkoutSet: Codable, Hashable, Sendable {
     var warmup = false
     /// When it was done (ms). The rest timer counts from the newest one.
     var at: Int?
+    /// A max effort (the bodyweight test): as many as you can, so `target` is the best to beat (0 before
+    /// there's one) and fewer isn't a miss.
+    var max = false
+    /// A max effort's time limit in seconds ("sit-ups in a minute"); nil is one unbroken set.
+    var capS: Int?
     var extra: [String: JSONValue] = [:]
 
-    static let known: Set<String> = ["weight_kg", "reps", "target", "warmup", "at"]
+    static let known: Set<String> = ["weight_kg", "reps", "target", "warmup", "at", "max", "cap_s"]
 
-    init(weightKg: Double, target: Int, warmup: Bool = false, reps: Int? = nil, at: Int? = nil) {
+    init(weightKg: Double, target: Int, warmup: Bool = false, reps: Int? = nil, at: Int? = nil, max: Bool = false,
+         capS: Int? = nil) {
         self.weightKg = weightKg; self.target = target; self.warmup = warmup; self.reps = reps; self.at = at
+        self.max = max; self.capS = capS
     }
     init(from decoder: Decoder) throws {
         let r = try RowReader(decoder)
-        weightKg = max(0, r.double("weight_kg") ?? 0)
-        reps = r.int("reps").map { max(0, $0) }
-        target = max(1, r.int("target") ?? 5)
+        weightKg = Swift.max(0, r.double("weight_kg") ?? 0)
+        reps = r.int("reps").map { Swift.max(0, $0) }
+        max = r.bool("max") ?? false
+        target = Swift.max(max ? 0 : 1, r.int("target") ?? (max ? 0 : 5))
         warmup = r.bool("warmup") ?? false
         at = r.int("at")
+        capS = r.int("cap_s").flatMap { $0 > 0 ? $0 : nil }
         extra = r.extras(known: WorkoutSet.known)
     }
     func encode(to encoder: Encoder) throws {
@@ -33,15 +53,20 @@ struct WorkoutSet: Codable, Hashable, Sendable {
         try w.put("weight_kg", weightKg); try w.putOrNull("reps", reps); try w.put("target", target)
         if warmup { try w.put("warmup", warmup) }
         try w.put("at", at)
+        if max { try w.put("max", max) }
+        try w.put("cap_s", capS)
         try w.extras(extra, known: WorkoutSet.known)
     }
 
     var isDone: Bool { reps != nil }
-    var isMissed: Bool { (reps ?? target) < target }
+    var isMissed: Bool { !max && (reps ?? target) < target }
+    /// A max effort that beat the best before it.
+    var isRecord: Bool { max && target > 0 && (reps ?? 0) > target }
 }
 
 struct WorkoutExercise: Codable, Hashable, Sendable {
     var name: String
+    var kind: ExerciseKind = .weight
     /// Rest after a work set that hit its target; a missed set rests longer (Training.rest).
     var restS: Int = 180
     /// What the next session adds after every work set hit its target.
@@ -51,14 +76,17 @@ struct WorkoutExercise: Codable, Hashable, Sendable {
     var sets: [WorkoutSet] = []
     var extra: [String: JSONValue] = [:]
 
-    static let known: Set<String> = ["name", "rest_s", "increment_kg", "warmup", "sets"]
+    static let known: Set<String> = ["name", "kind", "rest_s", "increment_kg", "warmup", "sets"]
 
-    init(name: String, restS: Int = 180, incrementKg: Double? = nil, warmup: Bool = false, sets: [WorkoutSet] = []) {
-        self.name = name; self.restS = restS; self.incrementKg = incrementKg; self.warmup = warmup; self.sets = sets
+    init(name: String, kind: ExerciseKind = .weight, restS: Int = 180, incrementKg: Double? = nil, warmup: Bool = false,
+         sets: [WorkoutSet] = []) {
+        self.name = name; self.kind = kind; self.restS = restS; self.incrementKg = incrementKg; self.warmup = warmup
+        self.sets = sets
     }
     init(from decoder: Decoder) throws {
         let r = try RowReader(decoder)
         name = r.string("name") ?? "Exercise"
+        kind = ExerciseKind(json: r.string("kind"))
         restS = max(0, r.int("rest_s") ?? 180)
         incrementKg = r.double("increment_kg")
         warmup = r.bool("warmup") ?? false
@@ -67,13 +95,16 @@ struct WorkoutExercise: Codable, Hashable, Sendable {
     }
     func encode(to encoder: Encoder) throws {
         var w = RowWriter(encoder)
-        try w.put("name", name); try w.put("rest_s", restS); try w.put("increment_kg", incrementKg)
+        try w.put("name", name)
+        if kind != .weight { try w.put("kind", kind.rawValue) }
+        try w.put("rest_s", restS); try w.put("increment_kg", incrementKg)
         if warmup { try w.put("warmup", warmup) }
         try w.put("sets", sets)
         try w.extras(extra, known: WorkoutExercise.known)
     }
 
     var workSets: [WorkoutSet] { sets.filter { !$0.warmup } }
+    var isMaxEffort: Bool { !workSets.isEmpty && workSets.allSatisfy(\.max) }
     var warmupSets: [WorkoutSet] { sets.filter(\.warmup) }
     /// The heaviest work set's weight (the exercise's weight for the session).
     var workWeightKg: Double? { workSets.map(\.weightKg).max() }
@@ -175,38 +206,60 @@ struct Workout: Codable, Hashable, Identifiable, Sendable {
 
 struct RoutineExercise: Codable, Hashable, Sendable {
     var name: String
+    var kind: ExerciseKind = .weight
     var sets: Int = 3
+    /// Reps per set, or seconds for a hold.
     var reps: Int = 5
     var restS: Int = 180
     var incrementKg: Double = UnitFactor.kgPerLb * 5
+    /// Bodyweight and holds: the reps (or seconds) the next session adds after every set hit its target.
+    var increment: Int = 1
+    /// Every set is a max effort (Training.baseline), optionally in `capS` seconds.
+    var max = false
+    var capS: Int?
     /// Warm-up sets before the work sets (Training.warmups).
     var warmup = true
-    /// The first session's weight, before there's any history.
+    /// The first session's weight, before there's any history (for bodyweight, any added load).
     var weightKg: Double?
     var extra: [String: JSONValue] = [:]
 
-    static let known: Set<String> = ["name", "sets", "reps", "rest_s", "increment_kg", "warmup", "weight_kg"]
+    static let known: Set<String> = ["name", "kind", "sets", "reps", "rest_s", "increment_kg", "increment", "max", "cap_s",
+                                     "warmup", "weight_kg"]
 
     init(name: String, sets: Int = 3, reps: Int = 5, restS: Int = 180, incrementKg: Double, warmup: Bool = true,
          weightKg: Double? = nil) {
         self.name = name; self.sets = sets; self.reps = reps; self.restS = restS; self.incrementKg = incrementKg
         self.warmup = warmup; self.weightKg = weightKg
     }
+    /// A bodyweight exercise or a hold: no bar, no warm-ups.
+    init(name: String, kind: ExerciseKind, sets: Int = 3, reps: Int, increment: Int, restS: Int = 90, max: Bool = false,
+         capS: Int? = nil) {
+        self.name = name; self.kind = kind; self.sets = sets; self.reps = reps; self.increment = increment; self.restS = restS
+        self.max = max; self.capS = capS; incrementKg = 0; warmup = false
+    }
     init(from decoder: Decoder) throws {
         let r = try RowReader(decoder)
         name = r.string("name") ?? "Exercise"
-        sets = min(20, max(1, r.int("sets") ?? 3))
-        reps = min(100, max(1, r.int("reps") ?? 5))
-        restS = max(0, r.int("rest_s") ?? 180)
-        incrementKg = max(0, r.double("increment_kg") ?? UnitFactor.kgPerLb * 5)
-        warmup = r.bool("warmup") ?? true
+        kind = ExerciseKind(json: r.string("kind"))
+        sets = min(20, Swift.max(1, r.int("sets") ?? 3))
+        reps = min(kind == .hold ? 3600 : kind == .bodyweight ? 1000 : 100, Swift.max(1, r.int("reps") ?? (kind == .hold ? 30 : 5)))
+        restS = Swift.max(0, r.int("rest_s") ?? 180)
+        incrementKg = Swift.max(0, r.double("increment_kg") ?? UnitFactor.kgPerLb * 5)
+        increment = Swift.max(0, r.int("increment") ?? (kind == .hold ? 5 : 1))
+        max = r.bool("max") ?? false
+        capS = r.int("cap_s").flatMap { $0 > 0 ? $0 : nil }
+        warmup = r.bool("warmup") ?? (kind == .weight)
         weightKg = r.double("weight_kg")
         extra = r.extras(known: RoutineExercise.known)
     }
     func encode(to encoder: Encoder) throws {
         var w = RowWriter(encoder)
-        try w.put("name", name); try w.put("sets", sets); try w.put("reps", reps); try w.put("rest_s", restS)
+        try w.put("name", name)
+        if kind != .weight { try w.put("kind", kind.rawValue); try w.put("increment", increment) }
+        try w.put("sets", sets); try w.put("reps", reps); try w.put("rest_s", restS)
         try w.put("increment_kg", incrementKg); try w.put("warmup", warmup); try w.put("weight_kg", weightKg)
+        if max { try w.put("max", max) }
+        try w.put("cap_s", capS)
         try w.extras(extra, known: RoutineExercise.known)
     }
 }

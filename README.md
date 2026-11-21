@@ -141,8 +141,11 @@ More options, including script builds without an Xcode project, are in [app/READ
   server) and lifting in the spirit of LiftLog: Starting Strength or StrongLifts 5×5 (or
   your own routine), each session's weights worked out from the last (add 5 lb when every set hit its reps,
   repeat when one didn't), warm-up sets and plates per side, tap-to-count set bubbles, a rest timer with a
-  "rest's up" notification, and guided warm-up and cool-down stretches. Workouts sync like meals, and
-  `food workout` reads and logs them. The app shows only the selected day; history is for the agent.
+  "rest's up" notification, and guided warm-up and cool-down stretches. No gym: a Bodyweight program
+  (push-ups, squats, sit-ups, planks; reps and hold times go up as you hit them) and a bodyweight test
+  every few weeks (max push-ups, a minute of sit-ups and squats, the longest plank), with a hold timer, so
+  Trends shows each one growing from its baseline. Workouts sync like meals, and `food workout` reads and
+  logs them (`food workout progress` for the baselines). Today shows only the selected day.
 - **Opt-out meal reminders** that only fire when nothing is logged for that meal yet.
 - **Units** in metric or US, light and dark mode, and alternate app icons.
 

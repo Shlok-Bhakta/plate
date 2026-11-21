@@ -20,7 +20,7 @@ Commands
   recipe          add or edit a recipe built from ingredients
   goals           targets, plan (cut, maintain, bulk), overrides, body profile, auto or manual
   report          averages, adherence, weakest nutrients and trends over N days
-  workout         workouts from the Train tab (lifting, plus Apple Watch copies): list, add, rm
+  workout         workouts (lifting, bodyweight, holds, Apple Watch): list, add, progress, rm
   agent           AI logging for the app's photos: provider, model, key, prompt, spend (admin)
   query           read-only SQL over the database
   health          import daily weight and activity (CSV or JSON), or refresh from a health server
@@ -458,6 +458,7 @@ pub const WORKOUT: &str = r#"food workout: workouts, the same rows as the app's 
 Usage
   food workout [list] [--date D | --from D --to D] [--json]   (default: the last 30 days)
   food workout add --json < workout.json        (a new workout, or a newer copy of one by id)
+  food workout progress [name...] [--from D] [--json]   (bodyweight baselines and growth)
   food workout rm <id>...
 
 A workout is one session, with its exercises and sets inside:
@@ -467,7 +468,18 @@ A workout is one session, with its exercises and sets inside:
                   "sets": [{"weight_kg": 20.41, "reps": 5, "target": 5, "warmup": true, "at": ms},
                            {"weight_kg": 29.48, "reps": null, "target": 5}]}]}
 Weights are kg (1 lb = 0.45359237 kg); the app shows the user's units. reps null means the set
-isn't done yet; reps below target is a missed set. `add` fills in a new id, now, today
+isn't done yet; reps below target is a missed set.
+
+An exercise's "kind" says what it's measured in: absent or "weight" (a bar), "bodyweight" (reps
+of push-ups, sit-ups, squats...; weight_kg is any load added, usually 0), or "hold" (a plank,
+wall sit: target and reps are SECONDS). A set with "max": true is a max effort, as many as
+possible (optionally in "cap_s" seconds): its target is the best it had to beat (0 for the first)
+and it's never a miss. The app's Bodyweight test is one max effort each of Push-up, Sit-up (in
+60 s), Air Squat (in 60 s) and Plank, every 4 weeks or so; the first is the baseline. Use those
+exact names so they count as the same exercise. Training sessions progress by reps (or 5 s) when
+every set hits its target, and start at 60% of the best max effort. `progress` shows each
+bodyweight exercise and hold from baseline to latest: only max efforts once it's been tested,
+else each session's best set. `add` fills in a new id, now, today
 (or --date via "date": "yesterday") and source "agent"; send the whole workout, since the
 row is replaced. Routines (the programs the app rotates through, like Starting Strength) are
 in `food query "SELECT data FROM routines WHERE deleted = 0"`.
@@ -482,8 +494,17 @@ active_kcal is already in the day's Health active energy: never add it to the ca
 
 Examples
   food workout --date today
+  food workout progress
   echo '{"name": "Bench day", "exercises": [{"name": "Bench Press",
     "sets": [{"weight_kg": 60, "reps": 5, "target": 5}]}]}' | food workout add --json
+  echo '{"name": "Core", "exercises": [
+    {"name": "Push-up", "kind": "bodyweight", "rest_s": 90,
+     "sets": [{"weight_kg": 0, "reps": 15, "target": 15},
+              {"weight_kg": 0, "reps": 12, "target": 15}]},
+    {"name": "Plank", "kind": "hold", "rest_s": 60,
+     "sets": [{"weight_kg": 0, "reps": 45, "target": 45}]}]}' \
+    | food workout add --json
+  (a test: "sets": [{"weight_kg": 0, "reps": 31, "target": 28, "max": true, "cap_s": 60}])
 "#;
 
 pub const QUERY: &str = r#"food query: read-only SQL for anything else.

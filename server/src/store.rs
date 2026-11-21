@@ -180,7 +180,7 @@ fn check_amounts(table: &str, row: &Value) -> Result<(), String> {
                 amount(&exercise["rest_s"], "rest_s")?;
                 amount(&exercise["increment_kg"], "increment_kg")?;
                 for set in objects(&exercise["sets"], "sets")? {
-                    for key in ["weight_kg", "reps", "target"] {
+                    for key in ["weight_kg", "reps", "target", "cap_s"] {
                         amount(&set[key], key)?;
                     }
                 }
@@ -189,7 +189,7 @@ fn check_amounts(table: &str, row: &Value) -> Result<(), String> {
         "routines" => {
             for session in objects(&row["sessions"], "sessions")? {
                 for exercise in objects(&session["exercises"], "exercises")? {
-                    for key in ["sets", "reps", "rest_s", "increment_kg", "weight_kg"] {
+                    for key in ["sets", "reps", "rest_s", "increment_kg", "increment", "cap_s", "weight_kg"] {
                         amount(&exercise[key], key)?;
                     }
                 }

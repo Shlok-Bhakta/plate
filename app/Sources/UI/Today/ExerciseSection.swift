@@ -1,7 +1,7 @@
 // Today's Exercise section, after the meals: the selected day's workouts only (Plate lifts, with the Watch's
 // recording of one folded into it, and Apple Watch workouts on their own), the workout in progress, and on
-// today the routine's next session with Start. No history: aggregates are for the agent (`food workout`).
-// Picking a program the first time makes it a synced routine.
+// today the routine's next session with Start. No history: aggregates are for the agent (`food workout`), and
+// the bodyweight test's progress is in Trends. Picking a program the first time makes it a synced routine.
 import SwiftUI
 
 struct ExerciseSection: View {
@@ -38,7 +38,7 @@ struct ExerciseSection: View {
                         .id(routine.id) // a session picked for one routine doesn't carry over to another
                 } else {
                     Button { pickingProgram = true } label: {
-                        Label("Pick a lifting program", systemImage: "figure.strengthtraining.traditional")
+                        Label("Pick a program", systemImage: "figure.strengthtraining.traditional")
                             .font(.subheadline.weight(.medium))
                     }
                     .tint(Palette.accentInk)
@@ -82,6 +82,8 @@ struct ExerciseSection: View {
             }
             Button { editingRoutines = true } label: { Label("Routines", systemImage: "list.bullet.rectangle") }
             Button { center.start(copying: nil) } label: { Label("Empty workout", systemImage: "plus.square.dashed") }
+                .disabled(store.activeWorkout != nil)
+            Button { center.startTest() } label: { Label(Training.testName, systemImage: "figure.core.training") }
                 .disabled(store.activeWorkout != nil)
             Section("Stretch") {
                 ForEach(StretchKind.allCases) { kind in
@@ -178,6 +180,7 @@ private struct UpNextRow: View {
                 VStack(spacing: 6) {
                     ForEach(Array(plan.exercises.enumerated()), id: \.offset) { _, e in plannedRow(e) }
                 }
+                if routine.sessions.contains(where: { $0.exercises.contains { $0.kind != .weight } }) { testDue }
                 Button {
                     center.start(routine, session: index, stretchFirst: routine.stretch)
                     session = nil
@@ -195,21 +198,45 @@ private struct UpNextRow: View {
     }
 }
 
-/// "Squat          65 lb  3×5"
+/// "Squat          65 lb  3×5", "Push-up  BW  3×12", "Plank  3×0:35"
 private extension UpNextRow {
     func plannedRow(_ e: RoutineExercise) -> some View {
-        let kg = Training.plannedKg(e, history: store.workouts, unit: units.weight)
+        let planned = Training.planned(e, history: store.workouts, unit: units.weight)
+        let target = planned.workSets.first?.target ?? e.reps
         return HStack(spacing: Space.s) {
             Text(e.name).font(.subheadline)
             Spacer(minLength: Space.s)
-            Text(Training.weight(kg, units.weight)).font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
-            Text("\(e.sets)×\(e.reps)")
+            if e.kind != .hold {
+                Text(e.max ? "max" : Training.load(planned.workWeightKg ?? 0, e.kind, units.weight))
+                    .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+            }
+            Text(e.max ? "\(e.sets)×max" : "\(e.sets)×\(Training.amount(target, e.kind))")
                 .numberFont(14, .semibold, relativeTo: .subheadline)
                 .foregroundStyle(Palette.accentInk)
                 .frame(minWidth: 40, minHeight: 26)
                 .background(Palette.accent.opacity(0.16), in: .rect(cornerRadius: 8, style: .continuous))
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// The bodyweight test, when there's never been one or the last is four weeks old: the baseline everything
+/// is measured against, then the check on how it's grown.
+private extension UpNextRow {
+    @ViewBuilder var testDue: some View {
+        let last = Training.lastTest(in: store.workouts)
+        let age = last.map { Days.between($0.day, Days.today) } ?? .max
+        if age >= Training.testEveryDays {
+            Button { center.startTest() } label: {
+                Label(last == nil ? "Take the bodyweight test first to set your baseline"
+                      : "Bodyweight test due · last one \(age) days ago", systemImage: "figure.core.training")
+                    .font(.footnote.weight(.medium))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Palette.accentInk)
+            .padding(.top, 2)
+        }
     }
 }
 
@@ -261,7 +288,7 @@ private struct ProgramPicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
             Text("Pick a program").font(.system(.title, design: .rounded, weight: .bold))
-            Text("Plate works out each session's weights from your last one: add a little when every set hits its reps, repeat when one doesn't.")
+            Text("Plate works out each session from your last one: a little more weight (or a rep more, or a few seconds longer) when every set hits its target, the same when one doesn't.")
                 .font(.subheadline).foregroundStyle(.secondary)
             ForEach(Training.presets(units.weight), id: \.name) { preset in
                 Button { pick(preset) } label: { programRow(preset) }
@@ -279,7 +306,8 @@ private struct ProgramPicker: View {
 
     private func programRow(_ r: Routine) -> some View {
         HStack(spacing: Space.m) {
-            Image(systemName: "figure.strengthtraining.traditional")
+            let bodyweight = r.sessions.allSatisfy { $0.exercises.allSatisfy { $0.kind != .weight } }
+            Image(systemName: bodyweight ? "figure.core.training" : "figure.strengthtraining.traditional")
                 .font(.system(size: 22, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
