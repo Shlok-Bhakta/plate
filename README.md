@@ -137,6 +137,12 @@ More options, including script builds without an Xcode project, are in [app/READ
   micronutrients, and a daily view of every nutrient against its target.
 - **Live sync, offline first.** The app works offline with an outbox; changes from the CLI appear
   on the phone within about a second.
+- **Exercise on Today.** After the meals, the day's workouts: Apple Watch workouts (from the health
+  server) and lifting in the spirit of LiftLog: Starting Strength or StrongLifts 5×5 (or
+  your own routine), each session's weights worked out from the last (add 5 lb when every set hit its reps,
+  repeat when one didn't), warm-up sets and plates per side, tap-to-count set bubbles, a rest timer with a
+  "rest's up" notification, and guided warm-up and cool-down stretches. Workouts sync like meals, and
+  `food workout` reads and logs them. The app shows only the selected day; history is for the agent.
 - **Opt-out meal reminders** that only fire when nothing is logged for that meal yet.
 - **Units** in metric or US, light and dark mode, and alternate app icons.
 

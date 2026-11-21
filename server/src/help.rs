@@ -20,6 +20,7 @@ Commands
   recipe          add or edit a recipe built from ingredients
   goals           targets, plan (cut, maintain, bulk), overrides, body profile, auto or manual
   report          averages, adherence, weakest nutrients and trends over N days
+  workout         workouts from the Train tab (lifting, plus Apple Watch copies): list, add, rm
   agent           AI logging for the app's photos: provider, model, key, prompt, spend (admin)
   query           read-only SQL over the database
   health          import daily weight and activity (CSV or JSON), or refresh from a health server
@@ -452,6 +453,39 @@ Example
   food report --days 14
 "#;
 
+pub const WORKOUT: &str = r#"food workout: workouts, the same rows as the app's Train tab.
+
+Usage
+  food workout [list] [--date D | --from D --to D] [--json]   (default: the last 30 days)
+  food workout add --json < workout.json        (a new workout, or a newer copy of one by id)
+  food workout rm <id>...
+
+A workout is one session, with its exercises and sets inside:
+  {"id": "uuid", "day": "2026-11-11", "name": "Workout A", "routine_id": "uuid or null",
+   "started_at": ms, "ended_at": ms (absent while in progress), "stretch_s": 300, "note": "...",
+   "exercises": [{"name": "Squat", "rest_s": 180, "increment_kg": 2.27,
+                  "sets": [{"weight_kg": 20.41, "reps": 5, "target": 5, "warmup": true, "at": ms},
+                           {"weight_kg": 29.48, "reps": null, "target": 5}]}]}
+Weights are kg (1 lb = 0.45359237 kg); the app shows the user's units. reps null means the set
+isn't done yet; reps below target is a missed set. `add` fills in a new id, now, today
+(or --date via "date": "yesterday") and source "agent"; send the whole workout, since the
+row is replaced. Routines (the programs the app rotates through, like Starting Strength) are
+in `food query "SELECT data FROM routines WHERE deleted = 0"`.
+
+Apple Watch workouts (elliptical, runs, a Watch strength session) are copied in by `food health
+refresh` as source "health" rows with ids health-…: "activity", "active_kcal", "avg_hr",
+"max_hr", "distance_m", "recorded_by", no exercises. They're read-only copies of the health
+server's workouts (count them from here, not from `health query` as well), and their
+active_kcal is already in the day's Health active energy: never add it to the calories burned.
+"same_as": <id> means the Watch recorded a Plate workout that's listed too; it's one session.
+`rm` hides a Health copy for good; a pull won't bring it back.
+
+Examples
+  food workout --date today
+  echo '{"name": "Bench day", "exercises": [{"name": "Bench Press",
+    "sets": [{"weight_kg": 60, "reps": 5, "target": 5}]}]}' | food workout add --json
+"#;
+
 pub const QUERY: &str = r#"food query: read-only SQL for anything else.
 
 Usage
@@ -461,12 +495,13 @@ Prints a JSON array of row objects (no --json needed). Only statements that don'
 anything else is refused.
 
 Tables
-  foods, entries, goals, health_days   synced: id, version, updated_at (ms), deleted, data
-      (the row's JSON). Always filter deleted = 0. Read fields with json_extract, such as
-      json_extract(data, '$.nutrients.kcal'). Indexed copies as columns: entries.day
-      (the local day, YYYY-MM-DD), meal, food_id, logged_at; foods.kind, name, source_ref,
-      barcode, favorite; health_days.day. goals has one row, id 'current'. health_days.data has
-      weight_kg, active_kcal, basal_kcal, steps and exercise_min.
+  foods, entries, goals, health_days, workouts, routines
+      synced: id, version, updated_at (ms), deleted, data (the row's JSON). Always filter
+      deleted = 0. Read fields with json_extract, such as json_extract(data, '$.nutrients.kcal').
+      Indexed copies as columns: entries.day (the local day, YYYY-MM-DD), meal, food_id,
+      logged_at; foods.kind, name, source_ref, barcode, favorite; health_days.day; workouts.day.
+      goals has one row, id 'current'. health_days.data has weight_kg, active_kcal, basal_kcal,
+      steps and exercise_min. workouts and routines: see `food workout --help`.
   catalog      the USDA foods, per 100 g: fdc_id, dataset (foundation, sr_legacy, survey),
                name, category, nutrients (JSON per 100 g), portions (JSON [{label, grams}]).
   catalog_fts  full-text index on catalog name and category; join on catalog_fts.rowid = fdc_id.
@@ -745,6 +780,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("recipe", RECIPE),
     ("goals", GOALS),
     ("report", REPORT),
+    ("workout", WORKOUT),
     ("agent", AGENT),
     ("query", QUERY),
     ("health", HEALTH),

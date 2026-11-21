@@ -139,7 +139,7 @@ pub fn handle(state: &Arc<State>, line: &str) -> Value {
         "edit" => text(r, "id").and_then(|id| service::edit(state, id, &r["changes"])).map(|e| json!({"entry": e})),
         "rm" => {
             let ids: Vec<String> = r["ids"].as_array().map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            let table = if r["table"] == "foods" { "foods" } else { "entries" };
+            let table = match r["table"].as_str() { Some("foods") => "foods", Some("workouts") => "workouts", _ => "entries" };
             service::remove(state, table, &ids)
         }
         "today" => time::resolve_day(r["date"].as_str().unwrap_or("today")).and_then(|day| service::day_summary(&state.lock(), &day)),
@@ -148,6 +148,12 @@ pub fn handle(state: &Arc<State>, line: &str) -> Value {
             let to = time::resolve_day(r["to"].as_str().unwrap_or("today"))?;
             service::entries(&state.lock(), &from, &to)
         })(),
+        "workouts" => (|| {
+            let from = time::resolve_day(r["from"].as_str().unwrap_or("-29"))?;
+            let to = time::resolve_day(r["to"].as_str().unwrap_or("today"))?;
+            service::workouts(&state.lock(), &from, &to)
+        })(),
+        "workout-add" => service::save_workout(state, &r["workout"]).map(|w| json!({"workout": w})),
         "search" => service::search(state, text(r, "q").unwrap_or(""), r["limit"].as_u64().unwrap_or(15) as usize, r["off"] != false),
         "barcode" => text(r, "code").and_then(|code| service::barcode(state, code)).map(|food| json!({"food": food})),
         "suggest" => r["day"].as_str().map(time::resolve_day).transpose()

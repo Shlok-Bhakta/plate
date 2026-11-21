@@ -17,7 +17,7 @@ but anything running as your user can read both. This directory is a stricter, o
 - **A root-owned binary** in `/usr/local/bin/food`, so the login user can't swap it.
 - `/etc/plate/config.toml` (no secrets) tells the CLI where the socket is.
 - Optionally a `tailscale serve` route (HTTPS on the tailnet, port 8445 by default) and a user
-  timer that runs `food health refresh` every 30 minutes, if a separate Personal Health server's
+  timer that runs `food health refresh` every 5 minutes, if a separate Personal Health server's
   `health` CLI is installed.
 
 The trade-off: you can't open the database file yourself, even as root, without going through

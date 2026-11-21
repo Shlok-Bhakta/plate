@@ -3,7 +3,8 @@
 // the log changes (hand logs, and agent logs arriving through sync), on foreground, from a BGAppRefreshTask,
 // and when a HealthKit background wake launches the app. Tapping a reminder opens the Add sheet for that
 // meal; its "Same as yesterday" action logs yesterday's meal in the background and shows the undo toast
-// on the next open. AI log notifications (AgentCenter, category `plate.agent`) share the delegate.
+// on the next open. AI log notifications (AgentCenter, category `plate.agent`) and the workout's "rest's up"
+// (WorkoutCenter, `plate.rest`) share the delegate.
 import BackgroundTasks
 import SwiftUI
 import UIKit
@@ -313,6 +314,11 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
             completionHandler([.banner, .list, .sound])
             return
         }
+        // Rest's up: the workout screen's own timer says so; elsewhere in the app, a banner does.
+        if notification.request.content.categoryIdentifier == WorkoutCenter.restCategory {
+            Task { @MainActor in completionHandler(WorkoutCenter.shared.presented == nil ? [.banner, .sound] : []) }
+            return
+        }
         let (day, meal) = Self.target(notification.request.content.userInfo)
         let test = notification.request.identifier.hasPrefix("plate.test.")
         Task { @MainActor in
@@ -328,6 +334,13 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
             let id = info[AgentCenter.runKey] as? String
             Task { @MainActor in
                 if let id { AgentCenter.shared.openNotification([AgentCenter.runKey: id]) }
+                completionHandler()
+            }
+            return
+        }
+        if response.notification.request.content.categoryIdentifier == WorkoutCenter.restCategory {
+            Task { @MainActor in
+                WorkoutCenter.shared.openFromNotification()
                 completionHandler()
             }
             return

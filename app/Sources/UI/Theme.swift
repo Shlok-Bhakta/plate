@@ -38,6 +38,10 @@ enum Palette {
     static let vitaminInk = Color(light: 0x8A3AAE, dark: 0xD08BFF)
     static let mineral = Color(light: 0x6F8197, dark: 0x9EB0C7)
     static let mineralInk = Color(light: 0x52637A, dark: 0x9EB0C7)
+    /// Active energy (the hero's outer ring).
+    static let active = Color(light: 0xE0306A, dark: 0xFF5C8E)
+    static let activeInk = Color(light: 0xB81E52, dark: 0xFF5C8E)
+    static let activeDeep = Color(light: 0xA81A48, dark: 0xD93C6E)
     static let over = Color(light: 0xE5484D, dark: 0xFF6369)
     static let overInk = Color(light: 0xC2292E, dark: 0xFF6369)
     static let track = Color(light: 0x787880, dark: 0x787880, lightAlpha: 0.16, darkAlpha: 0.32)

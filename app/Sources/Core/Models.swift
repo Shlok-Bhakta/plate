@@ -23,7 +23,7 @@ enum Meal: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     }
 }
 
-enum Table: String, Codable, Sendable { case foods, entries, goals, healthDays = "health_days" }
+enum Table: String, Codable, Sendable { case foods, entries, goals, healthDays = "health_days", workouts, routines }
 
 func nowMs() -> Int { Int(Date().timeIntervalSince1970 * 1000) }
 
@@ -376,10 +376,13 @@ struct SyncPayload: Codable, Sendable {
     var entries: [Entry] = []
     var goals: [Goals] = []
     var healthDays: [HealthDay] = []
+    var workouts: [Workout] = []
+    var routines: [Routine] = []
 
     init(version: Int, reset: Bool = false, foods: [Food] = [], entries: [Entry] = [], goals: [Goals] = [],
-         healthDays: [HealthDay] = []) {
+         healthDays: [HealthDay] = [], workouts: [Workout] = [], routines: [Routine] = []) {
         self.version = version; self.reset = reset; self.foods = foods; self.entries = entries; self.goals = goals; self.healthDays = healthDays
+        self.workouts = workouts; self.routines = routines
     }
     init(from decoder: Decoder) throws {
         let r = try RowReader(decoder)
@@ -389,12 +392,15 @@ struct SyncPayload: Codable, Sendable {
         entries = r.value("entries") ?? []
         goals = r.value("goals") ?? []
         healthDays = r.value("health_days") ?? []
+        workouts = r.value("workouts") ?? []
+        routines = r.value("routines") ?? []
     }
     func encode(to encoder: Encoder) throws {
         var w = RowWriter(encoder)
         try w.put("version", version); if reset { try w.put("reset", reset) }
         try w.put("foods", foods); try w.put("entries", entries)
         try w.put("goals", goals); try w.put("health_days", healthDays)
+        try w.put("workouts", workouts); try w.put("routines", routines)
     }
 }
 

@@ -1,5 +1,6 @@
-// DESIGN 3: the TabView (Today, Trends, Library, Search), the Quick Log bottom accessory, and the
-// app-wide routing for the Add sheet, Entry edit and the scanner.
+// DESIGN 3: the TabView (Today, Trends, Library, Search), the Quick Log bottom accessory (the workout bar
+// while one runs), and the app-wide routing for the Add sheet, Entry edit, the scanner, the workout screen
+// and the guided stretches.
 import SwiftUI
 
 enum AppTab: Hashable { case today, trends, library, search }
@@ -82,6 +83,7 @@ struct RootView: View {
     @Environment(Router.self) private var router
     @Environment(\.scenePhase) private var phase
     @Namespace private var zoom
+    @State private var workouts = WorkoutCenter.shared
 
     var body: some View {
         @Bindable var router = router
@@ -97,7 +99,7 @@ struct RootView: View {
                     Tab(value: AppTab.search, role: .search) { SearchTabView() }
                 }
                 .tabBarMinimizeBehavior(.onScrollDown)
-                .modifier(QuickLogAccessory(enabled: router.tab != .search))
+                .modifier(QuickLogAccessory(tab: router.tab, workout: store.activeWorkout))
                 .agentHost(debug: true)
                 .sheet(item: $router.setupLink) { link in
                     NavigationStack { ServerConnectView(mode: .change, link: link) }
@@ -115,6 +117,17 @@ struct RootView: View {
         }
         .sheet(item: $router.editing) { ref in
             EntryEditView(entryID: ref.id)
+        }
+        .fullScreenCover(item: Binding(get: { workouts.presented.map(EntryRef.init) }, set: { workouts.presented = $0?.id })) { ref in
+            SessionView(workoutID: ref.id)
+                .fullScreenCover(item: Binding(get: { workouts.stretching?.workoutID == ref.id ? workouts.stretching : nil },
+                                               set: { if $0 == nil { workouts.stretching = nil } })) { request in
+                    StretchView(request: request)
+                }
+        }
+        .fullScreenCover(item: Binding(get: { workouts.presented == nil ? workouts.stretching : nil },
+                                       set: { if $0 == nil { workouts.stretching = nil } })) { request in
+            StretchView(request: request)
         }
         .environment(\.zoomNamespace, zoom)
         .onChange(of: phase, initial: true) { _, now in
@@ -159,15 +172,21 @@ struct RootView: View {
     }
 }
 
-/// The bottom accessory, hidden on the Search tab where the tab bar becomes the search field.
+/// The bottom accessory, hidden on the Search tab where the tab bar becomes the search field (iOS 26.1). While
+/// a workout runs it's the workout; the meals' ⊕ buttons still log food.
 private struct QuickLogAccessory: ViewModifier {
-    var enabled: Bool
+    var tab: AppTab
+    var workout: Workout?
     func body(content: Content) -> some View {
         if #available(iOS 26.1, *) {
-            content.tabViewBottomAccessory(isEnabled: enabled) { QuickLogBar() }
+            content.tabViewBottomAccessory(isEnabled: tab != .search) { bar }
         } else {
-            content.tabViewBottomAccessory { QuickLogBar() }
+            content.tabViewBottomAccessory { bar }
         }
+    }
+
+    @ViewBuilder private var bar: some View {
+        if let workout { WorkoutBar(workout: workout) } else { QuickLogBar() }
     }
 }
 
@@ -198,7 +217,12 @@ struct QuickLogBar: View {
         return left >= 0 ? "\(Fmt.kcal(left)) kcal left" : "\(Fmt.kcal(-left)) kcal over"
     }
 
+    // "Log breakfast" turns into "Log lunch" on the clock, which nothing observable changes: re-read it each minute.
     var body: some View {
+        TimelineView(.everyMinute) { _ in bar }
+    }
+
+    private var bar: some View {
         HStack(spacing: 6) {
             Button { router.openAdd(meal: meal, day: router.day) } label: {
                 HStack(spacing: 10) {

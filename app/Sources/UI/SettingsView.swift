@@ -96,7 +96,7 @@ struct SettingsView: View {
             Text("Goals")
         } footer: {
             Text(g.mode == "auto"
-                 ? "Auto recalculates your targets from Apple Health every 30 minutes. Overrides always win."
+                 ? "Auto recalculates your targets from Apple Health every 5 minutes. Overrides always win."
                  : "Manual keeps your targets exactly as you set them.")
         }
         .id("goals")

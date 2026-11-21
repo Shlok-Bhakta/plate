@@ -12,7 +12,7 @@
 //   -PlateClock HH:mm         pretend it's this time today (in the server's zone)
 //   -PlateUnits us|metric     save that unit system (Settings → Units) before the first screen draws
 //   -PlateDaysAgo <n>         select the day n days before today in Today
-//   -PlateScrollTo <section>  scroll Today to breakfast, lunch, dinner, snack, water, nutrients or health
+//   -PlateScrollTo <section>  scroll Today to breakfast, lunch, dinner, snack, exercise or nutrients
 //   -PlateConnection <state>  force the sync pill: offline, syncing, auth
 //   -PlateState loading       show the first-launch placeholder
 //   -PlateOnboarding <url|link> prefill onboarding (a build without Secrets.swift); -PlateOnboardingScroll form,
@@ -46,6 +46,8 @@
 //              -PlateAgentEffort none|low|medium|high (the demo's Speed),
 //              -PlateAgent unconfigured, -PlateAgentAutoLog YES, -PlateDemoPhoto <file in Documents>,
 //              -PlateInstructionsCollapsed YES
+//   Exercise: -PlateScrollTo exercise; -PlateScreen workout (the demo routine's next session, 4 sets in and resting;
+//          -PlateWorkoutSets N does N sets) | stretch (-PlateStretch cooldown; -PlateStretchStart YES skips the overview)
 //   Reminders: -PlateScreen reminders (Settings, scrolled to Reminders); -PlateReminders denied shows the
 //              "off in iOS Settings" state in demo mode; -PlateRemindersIntro YES shows the one-time intro in
 //              demo mode; -PlateTestReminder breakfast|lunch|dinner|summary delivers one in 4 s
@@ -207,6 +209,27 @@ enum DebugLaunch {
         case "library", "recipes", "foods", "recipe", "newrecipe", "picker", "ingredient", "recipedetail":
             router.tab = .library
         case "search": router.tab = .search
+        case "workout":
+            // The demo routine's next session, a few sets in and resting.
+            guard let routine = store.routines.first else { break }
+            let center = WorkoutCenter.shared
+            var w = Training.makeWorkout(routine: routine, session: Training.nextSession(for: routine, in: store.workouts),
+                                         history: store.workouts, unit: Units.current.weight, day: Days.today,
+                                         now: nowMs() - 14 * 60_000)
+            let done = defaults.integer(forKey: "PlateWorkoutSets")
+            var n = 0, at = w.startedAt
+            for i in w.exercises.indices {
+                for j in w.exercises[i].sets.indices where n < (done > 0 ? done : 4) {
+                    w.exercises[i].sets[j].reps = w.exercises[i].sets[j].target
+                    w.exercises[i].sets[j].at = at
+                    at += 2 * 60_000
+                    n += 1
+                }
+            }
+            if let last = Training.lastDone(w) { w.exercises[last.exercise].sets[last.set].at = nowMs() - 70_000 }
+            store.save(workout: w)
+            center.presented = w.id
+        case "stretch": WorkoutCenter.shared.stretching = StretchRequest(kind: defaults.string(forKey: "PlateStretch") == "cooldown" ? .coolDown : .warmUp)
         default: break
         }
     }

@@ -69,6 +69,27 @@ CREATE TABLE IF NOT EXISTS health_days (
 );
 CREATE INDEX IF NOT EXISTS health_days_version ON health_days (version);
 
+-- Strength training: one row per session (exercises and sets inside), and the routines they follow.
+CREATE TABLE IF NOT EXISTS workouts (
+    id         TEXT PRIMARY KEY,
+    version    INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted    INTEGER NOT NULL DEFAULT 0,
+    data       TEXT NOT NULL,
+    day        TEXT                      -- the local day it started, in the configured time zone
+);
+CREATE INDEX IF NOT EXISTS workouts_version ON workouts (version);
+CREATE INDEX IF NOT EXISTS workouts_day ON workouts (day);
+
+CREATE TABLE IF NOT EXISTS routines (
+    id         TEXT PRIMARY KEY,
+    version    INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted    INTEGER NOT NULL DEFAULT 0,
+    data       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS routines_version ON routines (version);
+
 -- A client food that duplicated an existing source_ref; writes to the alias go to the real food.
 CREATE TABLE IF NOT EXISTS food_aliases (
     alias TEXT PRIMARY KEY,
@@ -119,7 +140,7 @@ CREATE TABLE IF NOT EXISTS tokens (
 );
 ";
 
-pub const SYNCED: &[&str] = &["foods", "entries", "goals", "health_days"];
+pub const SYNCED: &[&str] = &["foods", "entries", "goals", "health_days", "workouts", "routines"];
 
 pub fn path() -> PathBuf {
     crate::config::get().database.clone()

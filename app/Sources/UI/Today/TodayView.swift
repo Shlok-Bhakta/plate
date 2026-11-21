@@ -1,5 +1,6 @@
-// DESIGN 4.1 Today: week strip, hero ring and macros, meal sections, water, the nutrients insight
-// and health tiles, in an inset-grouped List so swipe actions are native.
+// DESIGN 4.1 Today: week strip, the hero (calories, micronutrients, active energy, weigh-in, water) and
+// macros, the meal sections, the day's exercise and the nutrients insight, in an inset-grouped List so swipe
+// actions are native. Everything is the selected day's; trends and history are for Trends and the agent.
 import SwiftUI
 
 /// The slide and fade applied to day-dependent rows when the selected day changes.
@@ -61,7 +62,7 @@ struct TodayView: View {
             }
             .toastHost()
             .task {
-                // Debug: -PlateScrollTo breakfast|lunch|dinner|snack|water|nutrients|health
+                // Debug: -PlateScrollTo breakfast|lunch|dinner|snack|exercise|nutrients
                 guard let target = UserDefaults.standard.string(forKey: "PlateScrollTo") else { return }
                 try? await Task.sleep(for: .milliseconds(600))
                 proxy.scrollTo(target, anchor: .top)
@@ -84,7 +85,8 @@ struct TodayView: View {
     @ViewBuilder private var content: some View {
         let summary = store.summary(for: day)
         Section {
-            HeroCard(summary: summary, goals: store.goals, showsEaten: $showsEaten,
+            HeroCard(summary: summary, goals: store.goals, activity: store.activity(for: day),
+                     water: (summary.waterMl, store.goals?.water ?? 3000), showsEaten: $showsEaten,
                      celebration: day == today ? store.proteinCelebration : 0)
                 .dayShifted()
                 .listRowInsets(EdgeInsets(top: 20, leading: Space.l, bottom: Space.l, trailing: Space.l))
@@ -93,17 +95,9 @@ struct TodayView: View {
         ForEach(Meal.allCases) { meal in
             MealSection(meal: meal, day: day, summary: summary).id(meal.rawValue)
         }
-        Section { WaterCard(day: day, ml: summary.waterMl, goalMl: store.goals?.water ?? 3000) }.id("water")
+        ExerciseSection(day: day).id("exercise")
         if let goals = store.goals, !summary.isEmpty {
             Section { NutrientsInsightCard(day: day, summary: summary, goals: goals) }.id("nutrients")
-        }
-        if store.hasHealth {
-            Section {
-                HealthTiles(day: day)
-                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                    .listRowBackground(Color.clear)
-            }
-            .id("health")
         }
     }
 

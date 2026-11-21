@@ -27,7 +27,8 @@ struct MergeResult: Sendable {
     var foodsChanged = false
     var goalsChanged = false
     var healthChanged = false
-    var isEmpty: Bool { changedDays.isEmpty && !foodsChanged && !goalsChanged && !healthChanged }
+    var trainingChanged = false
+    var isEmpty: Bool { changedDays.isEmpty && !foodsChanged && !goalsChanged && !healthChanged && !trainingChanged }
 }
 
 /// Every synced row, tombstones included (so a stale copy can't resurrect a deleted row).
@@ -37,14 +38,21 @@ struct LocalDatabase: Codable, Sendable {
     var entries: [String: Entry] = [:]
     var goals: Goals?
     var healthDays: [String: HealthDay] = [:]
+    var workouts: [String: Workout] = [:]
+    var routines: [String: Routine] = [:]
 
     init() {}
 
+    /// Bumped when a synced table is added. A cache written by an older app never kept that table's rows
+    /// but still moved its cursor past them, so it starts again from version 0 (LWW merges keep its rows).
+    static let tables = 2
+
     // Stored as arrays so the file reads like the sync payload.
-    private enum CodingKeys: String, CodingKey { case version, foods, entries, goals, healthDays = "health_days" }
+    private enum CodingKeys: String, CodingKey { case version, tables, foods, entries, goals, healthDays = "health_days", workouts, routines }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = (try? c.decode(Int.self, forKey: .version)) ?? 0
+        let tables = (try? c.decode(Int.self, forKey: .tables)) ?? 1
+        version = tables < Self.tables ? 0 : (try? c.decode(Int.self, forKey: .version)) ?? 0
         let f = (try? c.decode([Food].self, forKey: .foods)) ?? []
         foods = Dictionary(f.compactMap { food in food.id.map { ($0, food) } }, uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b })
         let e = (try? c.decode([Entry].self, forKey: .entries)) ?? []
@@ -52,14 +60,21 @@ struct LocalDatabase: Codable, Sendable {
         goals = try? c.decodeIfPresent(Goals.self, forKey: .goals)
         let h = (try? c.decode([HealthDay].self, forKey: .healthDays)) ?? []
         healthDays = Dictionary(h.map { ($0.id, $0) }, uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b })
+        let w = (try? c.decode([Workout].self, forKey: .workouts)) ?? []
+        workouts = Dictionary(w.map { ($0.id, $0) }, uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b })
+        let r = (try? c.decode([Routine].self, forKey: .routines)) ?? []
+        routines = Dictionary(r.map { ($0.id, $0) }, uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b })
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(version, forKey: .version)
+        try c.encode(Self.tables, forKey: .tables)
         try c.encode(Array(foods.values), forKey: .foods)
         try c.encode(Array(entries.values), forKey: .entries)
         try c.encodeIfPresent(goals, forKey: .goals)
         try c.encode(Array(healthDays.values), forKey: .healthDays)
+        try c.encode(Array(workouts.values), forKey: .workouts)
+        try c.encode(Array(routines.values), forKey: .routines)
     }
 
     /// Applies a sync payload with last-writer-wins per row, and advances `version`.
@@ -104,6 +119,20 @@ struct LocalDatabase: Codable, Sendable {
                 result.healthChanged = true
             }
         }
+        for w in payload.workouts {
+            if LWW.serverRowWins(updatedAt: w.updatedAt, version: w.version, local: workouts[w.id].map { ($0.updatedAt, $0.version) }),
+               workouts[w.id] != w {
+                workouts[w.id] = w
+                result.trainingChanged = true
+            }
+        }
+        for r in payload.routines {
+            if LWW.serverRowWins(updatedAt: r.updatedAt, version: r.version, local: routines[r.id].map { ($0.updatedAt, $0.version) }),
+               routines[r.id] != r {
+                routines[r.id] = r
+                result.trainingChanged = true
+            }
+        }
         version = max(version, payload.version)
         return result
     }
@@ -142,6 +171,22 @@ struct LocalDatabase: Codable, Sendable {
             g.version = nil
             fresh.goals = g
             resend.append(.upsert(.goals, g))
+        }
+        for r in routines.values.sorted(by: { $0.updatedAt < $1.updatedAt }) {
+            guard keep(r.updatedAt, over: fresh.routines[r.id]?.updatedAt) else { continue }
+            if r.deleted && fresh.routines[r.id] == nil { continue }
+            var r = r
+            r.version = nil
+            fresh.routines[r.id] = r
+            resend.append(r.deleted ? .delete(.routines, id: r.id, at: r.updatedAt) : .upsert(.routines, r))
+        }
+        for w in workouts.values.sorted(by: { $0.updatedAt < $1.updatedAt }) {
+            guard keep(w.updatedAt, over: fresh.workouts[w.id]?.updatedAt) else { continue }
+            if w.deleted && fresh.workouts[w.id] == nil { continue }
+            var w = w
+            w.version = nil
+            fresh.workouts[w.id] = w
+            resend.append(w.deleted ? .delete(.workouts, id: w.id, at: w.updatedAt) : .upsert(.workouts, w))
         }
         self = fresh
         return resend
@@ -188,6 +233,8 @@ struct LocalDatabase: Codable, Sendable {
         case Table.entries.rawValue: entries[id] = nil
         case Table.goals.rawValue: goals = nil
         case Table.healthDays.rawValue: healthDays[id] = nil
+        case Table.workouts.rawValue: workouts[id] = nil
+        case Table.routines.rawValue: routines[id] = nil
         default: break
         }
     }
@@ -221,6 +268,24 @@ struct LocalDatabase: Codable, Sendable {
                 guard let f = try? decoder.decode(Food.self, from: data),
                       LWW.incomingWins(incoming: f.updatedAt, local: foods[id]?.updatedAt) else { continue }
                 put(f)
+            case (Table.workouts.rawValue, "delete"):
+                guard var w = workouts[id], LWW.incomingWins(incoming: at, local: w.updatedAt) else { continue }
+                w.deleted = true
+                w.updatedAt = at
+                workouts[id] = w
+            case (Table.routines.rawValue, "delete"):
+                guard var r = routines[id], LWW.incomingWins(incoming: at, local: r.updatedAt) else { continue }
+                r.deleted = true
+                r.updatedAt = at
+                routines[id] = r
+            case (Table.workouts.rawValue, _):
+                guard let w = try? decoder.decode(Workout.self, from: data),
+                      LWW.incomingWins(incoming: w.updatedAt, local: workouts[id]?.updatedAt) else { continue }
+                workouts[id] = w
+            case (Table.routines.rawValue, _):
+                guard let r = try? decoder.decode(Routine.self, from: data),
+                      LWW.incomingWins(incoming: r.updatedAt, local: routines[id]?.updatedAt) else { continue }
+                routines[id] = r
             case (Table.goals.rawValue, _):
                 guard let g = try? decoder.decode(Goals.self, from: data),
                       LWW.incomingWins(incoming: g.updatedAt, local: goals?.updatedAt) else { continue }

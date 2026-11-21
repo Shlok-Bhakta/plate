@@ -56,7 +56,7 @@ pub fn resolve_id(db: &Connection, table: &str, text: &str) -> Result<String, St
             return Err(format!("{text} matches more than one {table} row; give more of the id"));
         }
     }
-    Err(format!("no {} with id {text}", if table == "foods" { "food" } else { "entry" }))
+    Err(format!("no {} with id {text}", match table { "foods" => "food", "workouts" => "workout", _ => "entry" }))
 }
 
 /// An id, `fdc:N`, `off:CODE` or any stored source_ref to a saved food.
@@ -435,6 +435,33 @@ pub fn entries(db: &Connection, from: &str, to: &str) -> Result<Value, String> {
     Ok(json!({"from": from, "to": to, "entries": store::select(db, "entries", "day >= ?1 AND day <= ?2 ORDER BY day, logged_at", &[&from, &to])?}))
 }
 
+// MARK: Workouts
+
+pub fn workouts(db: &Connection, from: &str, to: &str) -> Result<Value, String> {
+    Ok(json!({"from": from, "to": to, "workouts": store::select(db, "workouts", "day >= ?1 AND day <= ?2 ORDER BY day, json_extract(data, '$.started_at')", &[&from, &to])?}))
+}
+
+/// Saves a whole workout (new, or a newer copy of one by id) from the CLI. Missing fields get the
+/// defaults the app would give: a new id, now, today, `source: "agent"`.
+pub fn save_workout(state: &State, workout: &Value) -> Result<Value, String> {
+    let mut row = workout.as_object().cloned().ok_or("the workout must be a JSON object")?;
+    if row.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+        row.insert("id".into(), json!(db::uuid()));
+    }
+    let id = row["id"].as_str().unwrap_or_default().to_string();
+    if let Some(date) = row.get("date").and_then(Value::as_str).map(str::to_string) {
+        row.remove("date");
+        row.insert("day".into(), json!(time::resolve_day(&date)?));
+    }
+    row.entry("source").or_insert(json!("agent"));
+    state.write(|db| {
+        let newer = store::get(db, "workouts", &id)?.map_or(0, |r| r.updated_at + 1);
+        row.insert("updated_at".into(), json!(time::now_ms().max(newer)));
+        store::apply(db, "workouts", "upsert", &Value::Object(row))?;
+        store::live(db, "workouts", &id)?.ok_or_else(|| "the workout wasn't saved".to_string())
+    })
+}
+
 pub fn report(db: &Connection, days: i64) -> Result<Value, String> {
     let days = days.clamp(1, 400);
     let today = time::today();
@@ -716,13 +743,57 @@ pub fn health(state: &State, push: &Value) -> Result<Value, String> {
             store::put(db, "health_days", &row)?;
             written += 1;
         }
+        let workouts_written = mirror_health_workouts(db, push["workouts"].as_array().map(Vec::as_slice).unwrap_or(&[]), now)?;
         let stale = store::select(db, "health_days", "day < ?1", &[&oldest])?;
         for row in &stale {
             store::put(db, "health_days", &json!({"id": row["id"], "day": row["day"], "deleted": true, "updated_at": now}))?;
         }
         let goals = goals::recompute(db)?;
-        Ok(json!({"days_written": written, "days_skipped": skipped, "days_pruned": stale.len(), "profile_ignored": ignored, "goals": goals}))
+        Ok(json!({"days_written": written, "days_skipped": skipped, "days_pruned": stale.len(), "profile_ignored": ignored,
+                  "workouts_written": workouts_written, "goals": goals}))
     })
+}
+
+/// Apple Health workouts from `food health refresh`, kept as read-only copies in `workouts`
+/// (`source: "health"`, ids `health-…`). They're for showing, never for the goals: their energy is
+/// already in the day's `active_kcal`. One the user deleted stays deleted. `same_as` names a Plate
+/// workout it overlaps (the Watch recording the same session), so the two aren't read as two.
+fn mirror_health_workouts(db: &Connection, workouts: &[Value], now: i64) -> Result<usize, String> {
+    if workouts.is_empty() {
+        return Ok(0);
+    }
+    let from = workouts.iter().filter_map(|w| w["day"].as_str()).min().and_then(|d| time::add_days(d, -1)).unwrap_or_default();
+    let logged: Vec<Value> = store::select(db, "workouts", "day >= ?1", &[&from])?
+        .into_iter().filter(|w| w["source"] != "health").collect();
+    let mut written = 0;
+    for workout in workouts {
+        let Some(id) = workout["id"].as_str().filter(|id| id.starts_with("health-")) else { continue };
+        let (Some(start), Some(end)) = (workout["started_at"].as_i64(), workout["ended_at"].as_i64()) else { continue };
+        let same_as = logged.iter().find(|w| {
+            let a = w["started_at"].as_i64().unwrap_or(0);
+            let b = w["ended_at"].as_i64().unwrap_or_else(time::now_ms);
+            end.min(b) - start.max(a) > 0
+        });
+        let mut row = workout.clone();
+        row["source"] = json!("health");
+        row["same_as"] = same_as.map_or(Value::Null, |w| w["id"].clone());
+        row["deleted"] = json!(false);
+        row["updated_at"] = json!(now);
+        if let Some(existing) = store::get(db, "workouts", id)? {
+            if existing.deleted {
+                continue;
+            }
+            let mut same = existing.data.clone();
+            same["updated_at"] = json!(now);
+            if same == row {
+                continue;
+            }
+            row["updated_at"] = json!(now.max(existing.updated_at + 1));
+        }
+        store::put(db, "workouts", &row)?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 /// `food goals profile key=value ...`: sets body facts by hand, for goals without a health source.
@@ -750,6 +821,26 @@ mod tests {
             "nutrients": {"kcal": 89, "protein": 1.09, "potassium": 358}, "portions": [{"label": "1 medium", "grams": 118}]})]).unwrap();
         catalog::finish(&db, &json!([])).unwrap();
         State::new(db)
+    }
+
+    #[test]
+    fn health_workouts_are_copies_that_stay_deleted_and_name_their_plate_twin() {
+        let state = state();
+        let t = time::now_ms() - 3_600_000;
+        let day = time::day_of(t);
+        let lift = save_workout(&state, &json!({"name": "Workout A", "day": day, "started_at": t, "ended_at": t + 2_700_000})).unwrap();
+        let watch = |id: &str, start: i64, kcal: f64| json!({"id": id, "day": day, "name": "Elliptical", "activity": "Elliptical",
+            "started_at": start, "ended_at": start + 1_800_000, "exercises": [], "active_kcal": kcal});
+        let push = |workouts: Vec<Value>| health(&state, &json!({"days": [], "workouts": workouts})).unwrap()["workouts_written"].clone();
+        assert_eq!(push(vec![watch("health-a", t + 600_000, 300.0), watch("health-b", t - 7_200_000, 250.0), json!({"id": "x"})]), json!(2));
+        assert_eq!(push(vec![watch("health-a", t + 600_000, 300.0)]), json!(0), "an unchanged copy isn't written again");
+        let list = workouts(&state.lock(), &day, &day).unwrap();
+        let a = list["workouts"].as_array().unwrap().iter().find(|w| w["id"] == "health-a").unwrap().clone();
+        assert_eq!((a["source"].as_str(), a["same_as"].clone()), (Some("health"), lift["id"].clone()), "the Watch's copy of the lift");
+        let b = list["workouts"].as_array().unwrap().iter().find(|w| w["id"] == "health-b").unwrap().clone();
+        assert!(b["same_as"].is_null());
+        state.write(|db| store::apply(db, "workouts", "delete", &json!({"id": "health-b", "updated_at": time::now_ms()})).map(|_| ())).unwrap();
+        assert_eq!(push(vec![watch("health-b", t - 7_200_000, 250.0)]), json!(0), "a deleted copy stays deleted");
     }
 
     #[test]

@@ -314,6 +314,9 @@ enum DemoData {
         for e in entries(today: today) { db.put(e) }
         db.goals = goals
         for h in healthDays(today: today) { db.healthDays[h.id] = h }
+        let routine = routine()
+        db.routines[routine.id] = routine
+        for w in workouts(today: today) { db.workouts[w.id] = w }
         return db
     }
 }

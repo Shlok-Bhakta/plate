@@ -25,6 +25,7 @@ fn allowed_flags(command: &str) -> Option<(&'static [&'static str], bool)> {
         "suggest" => (&["meal"], false),
         "food" => (&["favorites", "off"], false),
         "report" => (&["days"], false),
+        "workout" => (&["date", "from", "to"], false),
         "health" => (&["format", "birth-date", "sex", "height-cm"], false),
         "init" => (&["data-dir", "listen", "timezone", "encryption", "force"], false),
         "agent" => (&["base-url", "model", "key-stdin", "auto-log", "max-jobs", "photo", "text", "meal", "date", "yes", "default", "set",
@@ -217,6 +218,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
             if json_out { print_json(&reply) } else { println!("saved recipe: {}", food_detail(&reply["food"])) }
         }
         "goals" => goals_command(&args, json_out)?,
+        "workout" => workout_command(&args, json_out)?,
         "report" => {
             let days = args.number("days")?.unwrap_or(7.0) as i64;
             let reply = call(json!({"cmd": "report", "days": days}))?;
@@ -322,6 +324,81 @@ fn read_input(path: Option<&str>) -> Result<String, String> {
             Ok(text)
         }
     }
+}
+
+fn workout_command(args: &Args, json_out: bool) -> Result<(), String> {
+    match args.pos(0) {
+        None | Some("list") => {
+            let (from, to) = match args.get("date") {
+                Some(day) => (Some(day), Some(day)),
+                None => (args.get("from"), args.get("to")),
+            };
+            let reply = call(json!({"cmd": "workouts", "from": from, "to": to}))?;
+            if json_out {
+                print_json(&reply);
+                return Ok(());
+            }
+            let list = reply["workouts"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("no workouts from {} to {}", reply["from"].as_str().unwrap_or(""), reply["to"].as_str().unwrap_or(""));
+            }
+            for w in list { print!("{}", workout_text(&w)) }
+        }
+        Some("add") => {
+            if !args.has("json") || args.positional.len() > 1 { return Err(args.usage("use food workout add --json < workout.json")) }
+            let reply = call(json!({"cmd": "workout-add", "workout": stdin_json()?}))?;
+            print!("saved {}", workout_text(&reply["workout"]));
+        }
+        Some("rm") => {
+            if args.positional.len() < 2 { return Err(args.usage("food workout rm needs one or more workout ids")) }
+            let reply = call(json!({"cmd": "rm", "table": "workouts", "ids": &args.positional[1..]}))?;
+            if json_out { print_json(&reply) } else {
+                for r in reply["removed"].as_array().cloned().unwrap_or_default() {
+                    println!("removed {} {}", short(&r["id"]), r["name"].as_str().unwrap_or(""));
+                }
+            }
+        }
+        Some(other) => return Err(args.usage(format!("unknown workout command {other:?}; use list, add or rm"))),
+    }
+    Ok(())
+}
+
+/// A workout as the app's history card shows it: each exercise's done sets, grouped by weight.
+fn workout_text(w: &Value) -> String {
+    let day = w["day"].as_str().unwrap_or("");
+    let minutes = match (w["started_at"].as_i64(), w["ended_at"].as_i64()) {
+        (Some(a), Some(b)) if b > a => format!(" · {} min", (b - a + 30_000) / 60_000),
+        (_, None) => " · in progress".to_string(),
+        _ => String::new(),
+    };
+    let mut out = format!("{day} {} {} {}{minutes}", weekday(day), short(&w["id"]), w["name"].as_str().unwrap_or("Workout"));
+    if w["source"] == "health" {
+        let mut parts = vec!["Apple Health".to_string()];
+        if let Some(k) = w["active_kcal"].as_f64() { parts.push(format!("{} kcal (already in active energy)", k.round())); }
+        if let Some(hr) = w["avg_hr"].as_f64() { parts.push(format!("avg {} bpm", hr.round())); }
+        if let Some(m) = w["distance_m"].as_f64() { parts.push(format!("{:.2} km", m / 1000.0)); }
+        if let Some(same) = w["same_as"].as_str() { parts.push(format!("the Watch's recording of {}", short(&json!(same)))); }
+        return format!("{out}\n  {}\n", parts.join(" · "));
+    }
+    out.push('\n');
+    for exercise in w["exercises"].as_array().cloned().unwrap_or_default() {
+        let mut groups: Vec<(f64, Vec<String>)> = Vec::new();
+        for set in exercise["sets"].as_array().cloned().unwrap_or_default() {
+            let Some(reps) = set["reps"].as_f64() else { continue };
+            let kg = set["weight_kg"].as_f64().unwrap_or(0.0);
+            match groups.last_mut() {
+                Some((last, list)) if (*last - kg).abs() < 0.01 => list.push(crate::store::trim_number(reps)),
+                _ => groups.push((kg, vec![crate::store::trim_number(reps)])),
+            }
+        }
+        let sets: Vec<String> = groups.iter()
+            .map(|(kg, reps)| format!("{} kg ({} lb) x {}", crate::store::trim_number((kg * 10.0).round() / 10.0),
+                                      crate::store::trim_number((kg / 0.45359237).round()), reps.join(", ")))
+            .collect();
+        let name = exercise["name"].as_str().unwrap_or("?");
+        out.push_str(&format!("  {name:<18} {}\n", if sets.is_empty() { "not started".to_string() } else { sets.join(" · ") }));
+    }
+    out
 }
 
 fn health_command(args: &Args, json_out: bool) -> Result<(), String> {
@@ -842,7 +919,8 @@ fn job_timing(job: &Value) -> String {
 // MARK: Formatting
 
 fn short(id: &Value) -> String {
-    id.as_str().map(|s| s.chars().take(8).collect()).unwrap_or_else(|| "--------".into())
+    // Apple Health copies are "health-" and a hash, so they need a longer prefix to be told apart.
+    id.as_str().map(|s| s.chars().take(if s.starts_with("health-") { 14 } else { 8 }).collect()).unwrap_or_else(|| "--------".into())
 }
 
 pub(crate) fn num(x: f64) -> String {

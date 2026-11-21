@@ -89,7 +89,7 @@ if [ -n "$TAILSCALE_PORT" ] && ! tailscale serve status 2>/dev/null | grep -q ":
     tailscale serve --bg --https="$TAILSCALE_PORT" http://127.0.0.1:18792
 fi
 
-# Health context: $READER reads Health through its `health` CLI and pushes it every 30 minutes.
+# Health context: $READER reads Health through its `health` CLI and pushes it every 5 minutes.
 if [ "$HEALTH_TIMER" = yes ] || { [ "$HEALTH_TIMER" = auto ] && as_reader sh -c 'command -v health || [ -x /usr/local/bin/health ]' >/dev/null; }; then
     install -d -o "$READER" -g "$READER" "$user_units"
     install -o "$READER" -g "$READER" -m 644 deploy/hardened/personal-food-health.service deploy/hardened/personal-food-health.timer "$user_units/"

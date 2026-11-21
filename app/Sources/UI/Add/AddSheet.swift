@@ -221,13 +221,12 @@ struct FoodSearchView: View {
 
     @ViewBuilder private var results: some View {
         let local = store.searchLocal(trimmed)
-        let localIDs = Set(local.compactMap(\.id))
-        let mine = local + serverResults.filter { f in
-            guard let id = f.id else { return false }
-            return !localIDs.contains(id)
-        }
-        let others = serverResults.filter { $0.id == nil || store.food(id: $0.id) == nil && !localIDs.contains($0.id ?? "") }
-            .filter { $0.id == nil }
+        var seen = Set(local.map(\.listID))
+        // Server rows as the store has them now: a food renamed or deleted since the search, or a catalog
+        // result saved since (it's one of yours now, not listed twice).
+        let server = serverResults.compactMap(store.live).filter { seen.insert($0.listID).inserted }
+        let mine = local + server.filter { $0.id != nil }
+        let others = server.filter { $0.id == nil }
         let catalog = others.filter { !($0.sourceRef ?? "").hasPrefix("off:") && $0.source != "off" }
         let products = others.filter { ($0.sourceRef ?? "").hasPrefix("off:") || $0.source == "off" }
 

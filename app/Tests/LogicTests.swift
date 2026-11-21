@@ -3,7 +3,8 @@
 // lenient decoding, day keys and the server's time zone, display units, server setup links, the Apple Health
 // daily totals, the demo fixture, and AI logging (config, model, job and draft decoding from Tests/Fixtures,
 // draft editing math, error copy, photo resizing with EXIF and GPS stripped, the speed settings, elapsed_ms and
-// cancelled jobs, the progress timer, and what a hidden job does when it finishes).
+// cancelled jobs, the progress timer, and what a hidden job does when it finishes), and training (workout and
+// routine rows and their sync, the A/B rotation, linear progression, warm-ups, the set tap cycle, rest, plates).
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -1085,6 +1086,181 @@ if let provider = CGDataProvider(data: Data(noise) as CFData),
 } else { check(false, "make the busy photo") }
 check(AgentImage.barcodeDigits(["0049000028911", " 5000112637922 ", "https://x.y", "12345", "0049000028911", "ABC123456", "123456789012345"])
       == ["0049000028911", "5000112637922"], "barcode digits: 6 to 14 digits, deduped")
+
+
+// MARK: Training
+
+do {
+    let lb = UnitFactor.kgPerLb
+    let ss = Training.presets(.lb)[0]
+    check(ss.sessions.map(\.name) == ["Workout A", "Workout B"], "Starting Strength has A and B")
+    check(ss.sessions[1].exercises.map(\.name) == ["Squat", "Overhead Press", "Deadlift"], "B is squat, press, deadlift")
+    check(near(ss.sessions[0].exercises[2].incrementKg, 10 * lb) && ss.sessions[0].exercises[2].sets == 1, "deadlift: 1×5, +10 lb")
+    check(near(Training.presets(.kg)[0].sessions[0].exercises[0].incrementKg, 2.5), "metric jumps are 2.5 kg")
+
+    // Rows round-trip, keeping unknown fields, and a sparse server row decodes.
+    var w = Training.makeWorkout(routine: ss, session: 1, history: [], unit: .lb, day: "2026-11-11", now: 1_790_000_000_000)
+    w.extra["coach"] = .string("kept")
+    let data = try! JSONEncoder().encode(w)
+    let back = try! JSONDecoder().decode(Workout.self, from: data)
+    check(back == w, "workout round-trips")
+    let json = String(decoding: data, as: UTF8.self)
+    check(json.contains("\"ended_at\":null") && json.contains("\"reps\":null") && json.contains("\"coach\":\"kept\""),
+          "in progress: ended_at and reps are null; extras kept")
+    let sparse = try! JSONDecoder().decode(Workout.self, from: Data(#"{"id":"x","deleted":true,"updated_at":5}"#.utf8))
+    check(sparse.deleted && sparse.exercises.isEmpty && sparse.name == "Workout", "a tombstone decodes")
+    let r2 = try! JSONDecoder().decode(Routine.self, from: try! JSONEncoder().encode(ss))
+    check(r2 == ss, "routine round-trips")
+
+    // First session: no history, so the bar (or 95 lb on the deadlift), with warm-ups only where there's room.
+    check(near(w.exercises[0].workWeightKg, 45 * lb) && w.exercises[0].warmupSets.isEmpty, "squat starts at the empty bar, no warm-ups")
+    check(w.exercises[0].warmup, "but keeps warm-ups on, so a heavier weight brings them in")
+    check(near(w.exercises[2].workWeightKg, 95 * lb), "deadlift starts at 95 lb")
+    check(w.exercises[2].warmupSets.map { Training.weightValue($0.weightKg, .lb) } == ["45", "45", "55", "75"],
+          "deadlift warm-ups: \(w.exercises[2].warmupSets.map { Training.weightValue($0.weightKg, .lb) })")
+
+    // The tap cycle: empty → target → one less … → 1 → empty; taking reps off keeps the time. 0 is never a tap
+    // away, so tapping a set that looks untouched can't save a failed one.
+    var set = WorkoutSet(weightKg: 20, target: 5)
+    Training.tap(&set, now: 100)
+    check(set.reps == 5 && set.at == 100 && !set.isMissed, "tap does the set at its target")
+    Training.tap(&set, now: 200)
+    check(set.reps == 4 && set.at == 100 && set.isMissed, "a second tap takes a rep off, same time")
+    for _ in 0..<3 { Training.tap(&set, now: 300) }
+    check(set.reps == 1, "down to 1")
+    Training.tap(&set, now: 400)
+    check(set.reps == nil && set.at == nil, "past 1 it's empty again, never 0")
+    for _ in 0..<12 { Training.tap(&set, now: 500) }
+    check(set.reps != 0, "no number of taps lands on 0")
+    var warmupSet = WorkoutSet(weightKg: 20, target: 5, warmup: true)
+    Training.tap(&warmupSet, now: 600)
+    check(warmupSet.reps == 5 && warmupSet.at == 600, "a warm-up ticks on at its target")
+    Training.tap(&warmupSet, now: 700)
+    check(warmupSet.reps == nil && warmupSet.at == nil, "and off again")
+
+    // Do every set of the squat at target, and miss a rep on the last press set.
+    var done = w
+    var t = 1_790_000_100_000
+    for i in done.exercises.indices.prefix(2) {
+        for j in done.exercises[i].sets.indices { Training.tap(&done.exercises[i].sets[j], now: t); t += 1000 }
+    }
+    let lastPress = done.exercises[1].sets.count - 1
+    Training.tap(&done.exercises[1].sets[lastPress], now: t)
+    check(Training.nextUp(done).map { [$0.exercise, $0.set] } == [2, 0], "next up is the deadlift's first set")
+    let rest = Training.rest(done)
+    check(rest?.since == t - 1000 && rest?.afterMissed == true && rest?.targetS == 180 + 120,
+          "a missed set rests 2 minutes longer: \(String(describing: rest))")
+    done.endedAt = t + 60_000
+    check(Training.rest(done) == nil, "no rest once it's finished")
+    check(near(done.volumeKg, 45 * lb * 15 + 45 * lb * 14), "volume counts done work sets: \(done.volumeKg)")
+
+    // Next time: A comes after B; the squat goes up 5 lb, the press repeats, the deadlift (never done) starts over.
+    let next = Training.makeWorkout(routine: ss, session: Training.nextSession(for: ss, in: [done]), history: [done],
+                                    unit: .lb, day: "2026-11-13", now: t + 86_400_000)
+    check(next.session == 0 && next.name == "Workout A", "A after B")
+    check(near(next.exercises[0].workWeightKg, 50 * lb), "squat +5 lb after every set hit 5")
+    var ohp = ss.sessions[1].exercises[1]
+    check(near(Training.plannedKg(ohp, history: [done], unit: .lb), 45 * lb), "the press repeats after a missed rep")
+    ohp.weightKg = 65 * lb
+    check(near(Training.plannedKg(ohp, history: [], unit: .lb), 65 * lb), "a routine's first weight is used without history")
+    check(Training.nextSession(for: ss, in: []) == 0, "a new routine starts at A")
+
+    // Warm-ups for 135 lb: bar ×5 ×2, 55 ×5 (40%), 80 ×3 (60%), 110 ×2 (80%).
+    let warm = Training.warmups(workKg: 135 * lb, unit: .lb)
+    check(warm.map { Training.weightValue($0.weightKg, .lb) } == ["45", "45", "55", "80", "110"] && warm.map(\.target) == [5, 5, 5, 3, 2],
+          "135 lb warm-ups: \(warm.map { Training.weightValue($0.weightKg, .lb) })")
+    check(Training.warmups(workKg: 20, unit: .kg).isEmpty, "no warm-ups at the bar")
+
+    // Plates and display.
+    check(Training.platesPerSide(135 * lb, unit: .lb).map { $0.plates } == [45], "135 lb is a 45 a side")
+    check(Training.platesPerSide(65 * lb, unit: .lb).map { $0.plates } == [10], "65 lb is a 10 a side")
+    check(Training.platesPerSide(102.5, unit: .kg).map { $0.plates } == [25, 15, 1.25], "102.5 kg: 25, 15, 1.25")
+    check(Training.platesPerSide(10, unit: .kg) == nil, "under the bar")
+    check(Training.weight(65 * lb, .lb) == "65 lb" && Training.weight(62.5, .kg) == "62.5 kg", "weights to a tenth")
+    check(Training.clock(185) == "3:05" && Training.clock(3725) == "1:02:05", "clock")
+    let groups = Training.groups(done.exercises[1].workSets)
+    check(groups.count == 1 && groups[0].sets.map(\.reps) == [5, 5, 4], "history groups sets by weight")
+    check(Training.history(of: "squat", in: [done, next]).map(\.reps) == [5], "history counts done sets only")
+    let again = Training.again(done, day: "2026-11-14")
+    check(again.id != done.id && again.doneWorkSets == 0 && again.exercises.count == 3, "again: same sets, none done")
+
+    // Warm-ups are optional: progress and "done" count work sets, and warm-ups left behind aren't next.
+    var b65 = Training.makeWorkout(routine: ss, session: 1, history: [], unit: .lb, day: "2026-11-14", now: 1_790_000_000_000)
+    b65.exercises[0] = Training.planned(RoutineExercise(name: "Squat", incrementKg: 5 * lb, weightKg: 65 * lb), history: [], unit: .lb)
+    check(b65.exercises[0].warmupSets.count == 3 && b65.workSetCount == 7, "65 lb squat: 3 warm-ups; 7 work sets in all: \(b65.workSetCount)")
+    check(Training.nextUp(b65).map { [$0.exercise, $0.set] } == [0, 0], "next is the first warm-up before anything's done")
+    Training.tap(&b65.exercises[0].sets[3], now: 1_790_000_010_000)
+    check(Training.nextUp(b65).map { [$0.exercise, $0.set] } == [0, 4], "a work set done skips the warm-ups before it")
+    check(b65.doneWorkSets == 1, "one work set done")
+    Training.tap(&b65.exercises[0].sets[4], now: 1_790_000_020_000)
+    Training.tap(&b65.exercises[0].sets[5], now: 1_790_000_030_000)
+    check(b65.exercises[0].isComplete, "every work set done completes the exercise without its warm-ups")
+    check(Training.nextUp(b65).map(\.exercise) == 1, "then the next exercise")
+
+    // A new weight: this set, the ones after it not done yet, or every work set; warm-ups follow until one's done.
+    var squat = b65.exercises[0]
+    Training.setWeight(70 * lb, in: &squat, from: 4, scope: .set, unit: .lb)
+    check(squat.workSets.map { Training.weightValue($0.weightKg, .lb) } == ["65", "70", "65"], "this set only")
+    var fresh = Training.planned(RoutineExercise(name: "Squat", incrementKg: 5 * lb, weightKg: 65 * lb), history: [], unit: .lb)
+    Training.tap(&fresh.sets[3], now: 1)
+    Training.setWeight(75 * lb, in: &fresh, from: 4, scope: .remaining, unit: .lb)
+    check(fresh.workSets.map { Training.weightValue($0.weightKg, .lb) } == ["65", "75", "75"], "remaining: from this set on")
+    check(fresh.warmupSets.map { Training.weightValue($0.weightKg, .lb) } == ["45", "45", "60"], "warm-ups follow the top weight")
+    Training.setWeight(60 * lb, in: &fresh, from: 4, scope: .all, unit: .lb)
+    check(fresh.workSets.allSatisfy { near($0.weightKg, 60 * lb) } && fresh.workSets[0].reps == 5, "all sets, keeping what's done")
+
+
+    // Apple Watch copies: read their fields, and fold into the Plate workout they recorded.
+    let watchDemo = DemoData.workouts(today: "2026-11-14")
+    let watched = Training.watchRecordings(watchDemo)
+    check(watched["demo-workout-4"]?.id == "health-demo-lift" && watched.count == 1, "the Watch's lift folds into the Plate workout")
+    let elliptical = watchDemo.first { $0.id == "health-demo-elliptical" }!
+    check(elliptical.isFromHealth && elliptical.activeKcal == 458 && elliptical.avgHeartRate == 137 && elliptical.activity == "Elliptical",
+          "a Health copy's fields")
+    check(Training.nextSession(for: DemoData.routine(), in: watchDemo) == Training.nextSession(for: DemoData.routine(), in: watchDemo.filter { !$0.isFromHealth }),
+          "Health copies don't move the routine along")
+    var overlapping = elliptical
+    overlapping.extra["same_as"] = nil
+    overlapping.startedAt = watchDemo[0].startedAt + 60_000
+    overlapping.endedAt = watchDemo[0].startedAt + 120_000
+    check(Training.watchRecordings([watchDemo[0], overlapping])[watchDemo[0].id]?.id == overlapping.id, "an overlap folds in before the server marks it")
+    let roundTrip = try! JSONDecoder().decode(Workout.self, from: JSONEncoder().encode(elliptical))
+    check(roundTrip.activeKcal == 458 && roundTrip.recordedBy == "Apple Watch", "Health fields survive the cache")
+
+    // Sync: workouts and routines merge last-writer-wins, survive the cache file, and are re-sent on a reset.
+    var db = LocalDatabase()
+    var row = done
+    row.version = 3
+    db.merge(SyncPayload(version: 3, workouts: [row], routines: [ss]))
+    check(db.workouts[done.id] != nil && db.routines[ss.id] != nil, "merged")
+    var older = row
+    older.updatedAt -= 10
+    older.name = "Old"
+    older.version = 4
+    check(!db.merge(SyncPayload(version: 4, workouts: [older])).trainingChanged, "an older copy loses")
+    let cached = try! JSONDecoder().decode(LocalDatabase.self, from: try! JSONEncoder().encode(db))
+    check(cached.workouts == db.workouts && cached.routines == db.routines, "cache file keeps them")
+    check(cached.version == db.version, "a current cache keeps its cursor")
+    let oldCache = try! JSONSerialization.data(withJSONObject: ["version": 900, "foods": [], "entries": []])
+    check(try! JSONDecoder().decode(LocalDatabase.self, from: oldCache).version == 0,
+          "a cache from before workouts syncs again from 0, so rows its cursor skipped arrive")
+    var local = row
+    local.updatedAt += 50
+    local.note = "felt strong"
+    db.workouts[local.id] = local
+    let resend = db.reset(to: SyncPayload(version: 1))
+    check(resend.contains { $0.key == "workouts/\(done.id)" } && resend.contains { $0.key == "routines/\(ss.id)" },
+          "a reset re-sends local workouts and routines")
+    var outbox = Outbox()
+    outbox.enqueue(.delete(.workouts, id: done.id, at: local.updatedAt + 1))
+    var replayed = db
+    replayed.replay(outbox)
+    check(replayed.workouts[done.id]?.deleted == true, "replay applies a queued delete")
+    let demo = DemoData.database(today: "2026-11-11")
+    check(demo.routines.count == 1 && demo.workouts.values.filter { !$0.isFromHealth }.count == 5 && demo.workouts.count == 7,
+          "demo has a routine, five lifts and two Watch workouts")
+    check(Training.nextSession(for: demo.routines.values.first!, in: Array(demo.workouts.values)) == 1, "demo: B is next")
+}
 
 print("\(checks - failures)/\(checks) checks passed")
 if failures > 0 { exit(1) }

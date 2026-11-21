@@ -59,9 +59,11 @@ pub fn put(db: &Connection, table: &str, data: &Value) -> Result<i64, String> {
             "INSERT OR REPLACE INTO entries (id, version, updated_at, deleted, data, day, meal, food_id, logged_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![id, version, updated_at, deleted, text, s("day"), s("meal"), s("food_id"), data["logged_at"].as_i64()]),
-        "health_days" => db.execute(
-            "INSERT OR REPLACE INTO health_days (id, version, updated_at, deleted, data, day) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "health_days" | "workouts" => db.execute(
+            &format!("INSERT OR REPLACE INTO {table} (id, version, updated_at, deleted, data, day) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"),
             params![id, version, updated_at, deleted, text, s("day")]),
+        "routines" => db.execute("INSERT OR REPLACE INTO routines (id, version, updated_at, deleted, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+                                 params![id, version, updated_at, deleted, text]),
         _ => db.execute("INSERT OR REPLACE INTO goals (id, version, updated_at, deleted, data) VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![id, version, updated_at, deleted, text]),
     };
@@ -172,6 +174,27 @@ fn check_amounts(table: &str, row: &Value) -> Result<(), String> {
             amount(&row["servings"], "servings")?;
             amount(&row["grams"], "grams")?;
         }
+        "workouts" => {
+            amount(&row["stretch_s"], "stretch_s")?;
+            for exercise in objects(&row["exercises"], "exercises")? {
+                amount(&exercise["rest_s"], "rest_s")?;
+                amount(&exercise["increment_kg"], "increment_kg")?;
+                for set in objects(&exercise["sets"], "sets")? {
+                    for key in ["weight_kg", "reps", "target"] {
+                        amount(&set[key], key)?;
+                    }
+                }
+            }
+        }
+        "routines" => {
+            for session in objects(&row["sessions"], "sessions")? {
+                for exercise in objects(&session["exercises"], "exercises")? {
+                    for key in ["sets", "reps", "rest_s", "increment_kg", "weight_kg"] {
+                        amount(&exercise[key], key)?;
+                    }
+                }
+            }
+        }
         _ => {
             amount(&row["water_ml"], "water_ml")?;
             if let Some(split) = row["meal_split"].as_object() {
@@ -184,6 +207,15 @@ fn check_amounts(table: &str, row: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// A list of objects a row may carry: absent or null is empty.
+fn objects<'a>(value: &'a Value, name: &str) -> Result<&'a [Value], String> {
+    match value {
+        Value::Null => Ok(&[]),
+        Value::Array(list) if list.iter().all(Value::is_object) => Ok(list),
+        _ => Err(format!("{name} must be a list of objects")),
+    }
+}
+
 /// One CLI mutation. See `apply_from`.
 pub fn apply(db: &Connection, table: &str, op: &str, row: &Value) -> Result<Outcome, String> {
     apply_from(db, table, op, row, Origin::Cli)
@@ -192,8 +224,8 @@ pub fn apply(db: &Connection, table: &str, op: &str, row: &Value) -> Result<Outc
 /// One client or CLI mutation. Last writer wins by `updated_at`; an older write is ignored. A row
 /// that could hurt a client (too big, a timestamp out of range, a number that isn't one) is an error.
 pub fn apply_from(db: &Connection, table: &str, op: &str, row: &Value, origin: Origin) -> Result<Outcome, String> {
-    if !matches!(table, "foods" | "entries" | "goals") {
-        return Err(format!("{table:?} can't be written; use foods, entries or goals"));
+    if !matches!(table, "foods" | "entries" | "goals" | "workouts" | "routines") {
+        return Err(format!("{table:?} can't be written; use foods, entries, goals, workouts or routines"));
     }
     if !matches!(op, "upsert" | "delete") {
         return Err(format!("unknown op {op:?}"));
@@ -223,7 +255,8 @@ pub fn apply_from(db: &Connection, table: &str, op: &str, row: &Value, origin: O
     if merged_at.is_some_and(|at| updated_at <= at) {
         return Ok(Outcome { applied: false, id });
     }
-    for key in ["created_at", "logged_at"] {
+    let stamps: &[&str] = if table == "workouts" { &["created_at", "logged_at", "started_at", "ended_at"] } else { &["created_at", "logged_at"] };
+    for &key in stamps {
         match timestamp(&data, key, origin, now)? {
             Some(ms) => data.insert(key.into(), json!(ms)),
             None => data.remove(key),
@@ -292,6 +325,12 @@ pub fn apply_from(db: &Connection, table: &str, op: &str, row: &Value, origin: O
             }
         }
         "entries" => normalize_entry(db, &mut value),
+        "workouts" => normalize_workout(&mut value),
+        "routines" => {
+            if !value["name"].is_string() {
+                value["name"] = json!("Routine");
+            }
+        }
         _ => {
             // The basis belongs to the server; clients only choose mode, plan and overrides.
             let stored = existing.as_ref().map(|e| e.data.clone()).unwrap_or_else(goals::default_row);
@@ -371,10 +410,7 @@ fn normalize_entry(db: &Connection, entry: &mut Value) {
     }
     let logged_at = entry["logged_at"].as_i64().unwrap_or_else(|| entry["updated_at"].as_i64().unwrap_or_else(time::now_ms));
     entry["logged_at"] = json!(logged_at);
-    let day_ok = entry["day"].as_str().is_some_and(|d| {
-        time::parse_day(d).map(time::format_day).as_deref() == Some(d) && ("2000".."2101").contains(&&d[..4])
-    });
-    if !day_ok {
+    if !valid_day(&entry["day"]) {
         entry["day"] = json!(time::day_of(logged_at));
     }
     if !matches!(entry["meal"].as_str(), Some("breakfast" | "lunch" | "dinner" | "snack")) {
@@ -383,6 +419,26 @@ fn normalize_entry(db: &Connection, entry: &mut Value) {
     if !entry["servings"].is_number() {
         entry["servings"] = json!(1);
     }
+}
+
+/// A workout's `day` is the local day it started; `name` and `exercises` are always there.
+fn normalize_workout(workout: &mut Value) {
+    let started_at = workout["started_at"].as_i64().unwrap_or_else(|| workout["updated_at"].as_i64().unwrap_or_else(time::now_ms));
+    workout["started_at"] = json!(started_at);
+    if !valid_day(&workout["day"]) {
+        workout["day"] = json!(time::day_of(started_at));
+    }
+    if !workout["name"].is_string() {
+        workout["name"] = json!("Workout");
+    }
+    if !workout["exercises"].is_array() {
+        workout["exercises"] = json!([]);
+    }
+}
+
+/// A real `YYYY-MM-DD` from 2000 to 2100.
+fn valid_day(day: &Value) -> bool {
+    day.as_str().is_some_and(|d| time::parse_day(d).map(time::format_day).as_deref() == Some(d) && ("2000".."2101").contains(&&d[..4]))
 }
 
 pub fn serving_grams(food: &Value) -> Option<f64> {
@@ -787,6 +843,37 @@ mod tests {
         // A day that doesn't exist comes from logged_at instead.
         app("entries", json!({"id": "d", "day": "2026-02-31", "logged_at": T, "updated_at": T})).unwrap();
         assert_eq!(live(&db, "entries", "d").unwrap().unwrap()["day"], json!(time::day_of(T)));
+    }
+
+    #[test]
+    fn workouts_and_routines_sync_and_are_checked() {
+        let db = db::memory();
+        let set = json!({"weight_kg": 29.48, "reps": 5, "target": 5, "at": T});
+        let workout = json!({"id": "w", "name": "Workout A", "day": "nope", "started_at": T, "updated_at": T + 1,
+                             "exercises": [{"name": "Squat", "rest_s": 180, "sets": [set, {"weight_kg": 29.48, "reps": null, "target": 5}]}]});
+        assert!(apply_from(&db, "workouts", "upsert", &workout, Origin::App).unwrap().applied);
+        let stored = live(&db, "workouts", "w").unwrap().unwrap();
+        assert_eq!(stored["day"], json!(time::day_of(T)));
+        assert!(stored.get("ended_at").is_none());
+        upsert(&db, "routines", json!({"id": "r", "updated_at": T, "sessions": [{"name": "A", "exercises": [{"name": "Squat", "sets": 3, "reps": 5}]}]}));
+        assert_eq!(live(&db, "routines", "r").unwrap().unwrap()["name"], "Routine");
+        let synced = sync(&db, 0).unwrap();
+        assert_eq!((synced["workouts"].as_array().unwrap().len(), synced["routines"].as_array().unwrap().len()), (1, 1));
+        // Last writer wins, and a delete tombstones it like any other row.
+        let older = json!({"id": "w", "name": "Old", "updated_at": T});
+        assert!(!apply_from(&db, "workouts", "upsert", &older, Origin::App).unwrap().applied);
+        assert!(apply_from(&db, "workouts", "delete", &json!({"id": "w", "updated_at": T + 2}), Origin::App).unwrap().applied);
+        assert!(live(&db, "workouts", "w").unwrap().is_none());
+        // Rows that could hurt a client are refused.
+        for (table, bad) in [
+            ("workouts", json!({"id": "x", "updated_at": T, "exercises": [{"sets": [{"weight_kg": -5}]}]})),
+            ("workouts", json!({"id": "x", "updated_at": T, "exercises": "squat"})),
+            ("workouts", json!({"id": "x", "updated_at": T, "exercises": [{"sets": [1]}]})),
+            ("workouts", json!({"id": "x", "updated_at": T, "ended_at": i64::MAX})),
+            ("routines", json!({"id": "x", "updated_at": T, "sessions": [{"exercises": [{"reps": "five"}]}]})),
+        ] {
+            assert!(apply_from(&db, table, "upsert", &bad, Origin::App).is_err(), "{bad}");
+        }
     }
 
     #[test]

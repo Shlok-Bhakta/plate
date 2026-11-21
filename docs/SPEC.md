@@ -23,7 +23,7 @@ The generic self-hosted setup is in `server/README.md`: `food init`, then `food 
 - HTTP on `127.0.0.1:18792`, optionally exposed to the tailnet with `tailscale serve --bg --https=8445 http://127.0.0.1:18792`, giving `https://<machine>.<tailnet>.ts.net:8445`. The script leaves existing serve entries alone.
 - Unix socket `/run/personal-food/food.sock`. It only answers root, the service's own user and the login user's uid (`READER`, passed as `FOOD_READER_UID` / `socket_uids`), checked with SO_PEERCRED. The install script writes `/etc/plate/config.toml` (socket path, no secrets) so the login user's CLI finds the socket. The socket can write, because agents log food through it.
 - App auth: `Authorization: Bearer <token>`, with tokens stored as SHA-256 hashes. `food rotate-token [grace-hours]` (also `food token new`) prints a new token. The app stores it in the Keychain, entered at onboarding or built in from an optional, gitignored `app/Secrets.swift`.
-- Health context (optional): if a separate Personal Health server's `health` CLI is installed, `food health refresh`, run as the login user, calls `health query ...`, builds per-day rows plus a profile (deduplicated by source, in the server's time zone), and sends them over the socket. The service never reads the health server's database. A user timer `personal-food-health.timer` runs it every 30 minutes. The service then recomputes the adaptive goals. Without a health server, the app or `food health import` supplies the same rows (see "Server notes").
+- Health context (optional): if a separate Personal Health server's `health` CLI is installed, `food health refresh`, run as the login user, calls `health query ...`, builds per-day rows plus a profile (deduplicated by source, in the server's time zone), and sends them over the socket. The service never reads the health server's database. A user timer `personal-food-health.timer` runs it every 5 minutes. The service then recomputes the adaptive goals. Without a health server, the app or `food health import` supplies the same rows (see "Server notes").
 
 ## Data model
 
@@ -93,6 +93,32 @@ Auto mode works like this. BMR comes from Mifflin–St Jeor, using the latest we
 
 `{ "id": "2026-11-08", "day": "2026-11-08", "weight_kg": 72.1, "active_kcal": 540, "basal_kcal": 1700, "steps": 9123, "exercise_min": 34, "updated_at": 0 }`. Fields are null when unknown. Keep 400 days.
 
+### `workouts` (synced): strength training
+
+One row per session, with its exercises and sets inside (the Exercise section of the app's Today, and `food workout`):
+
+```json
+{ "id": "uuid", "day": "2026-11-11", "name": "Workout B", "routine_id": "uuid or null", "session": 1,
+  "started_at": 0, "ended_at": 0, "stretch_s": 300, "note": "felt strong", "source": "app | agent",
+  "exercises": [ { "name": "Squat", "rest_s": 180, "increment_kg": 2.27, "warmup": true,
+                   "sets": [ { "weight_kg": 20.41, "reps": 5, "target": 5, "warmup": true, "at": 0 },
+                             { "weight_kg": 29.48, "reps": null, "target": 5 } ] } ],
+  "updated_at": 0, "deleted": false }
+```
+
+Weights are kg, like every stored amount; the app shows the user's units. `day` is the local day it started. `ended_at` is absent or null while it's in progress (the app shows one in-progress workout). A set's `reps` is null until it's done, and below `target` it's a missed set (0 is a set attempted with no reps, never the app's default for a tapped set); warm-ups are optional, so a workout's progress counts work sets only; `at` is when it was done, and the app's rest timer counts from the newest one (a minute after a warm-up, `rest_s` after a work set at its target, two minutes more after a missed one). `session` is the index of the routine's session it followed. `stretch_s` is the guided stretching done with it. An exercise's `warmup` means its warm-up sets follow the work weight: changing the weight in the app works out the warm-ups not done yet again.
+
+### `routines` (synced)
+
+```json
+{ "id": "uuid", "name": "Starting Strength", "stretch": true, "created_at": 0,
+  "sessions": [ { "name": "Workout A", "exercises": [ { "name": "Squat", "sets": 3, "reps": 5, "rest_s": 180,
+                                                       "increment_kg": 2.27, "warmup": true, "weight_kg": null } ] } ],
+  "updated_at": 0, "deleted": false }
+```
+
+Sessions rotate in order (the next is the one after the newest workout with this `routine_id`). The app plans each exercise by linear progression: the newest session's top work weight for that exercise name, plus `increment_kg` when every work set was done at its target, else the same weight; with no history, `weight_kg`, else the empty bar (95 lb or 40 kg for deadlifts, barbell rows and cleans). `warmup` adds Starting Strength's warm-ups (the empty bar twice for 5, then 40% for 5, 60% for 3 and 80% for 2, rounded to 5 lb or 2.5 kg). The app ships Starting Strength and StrongLifts 5×5 as presets; picking one saves it as a routine. Which routine Today's Up next follows is a setting on the phone. The guided stretches (a warm-up and a cool-down) are built into the app, not synced.
+
 ### Not synced
 
 - `catalog`: the USDA FoodData Central seed (Foundation, SR Legacy and FNDDS survey foods, which cover mixed dishes like "pizza, cheese, regular crust"). Nutrients are **per 100 g**, plus the USDA portions (`1 cup = 245 g`). Use FTS5 search over name and description. `food seed-usda` downloads and imports it, and is idempotent.
@@ -105,8 +131,8 @@ All routes except `/v1/ping` need the bearer token. Bodies are JSON. Errors are 
 
 - `GET /v1/ping` returns `{"ok":true,"version":N}`.
 - `GET /v1/meta` returns the nutrient list described above.
-- `GET /v1/sync?since=V&wait=S` returns `{"version": N, "foods":[...], "entries":[...], "goals":[...], "health_days":[...]}` with every row whose `version > V`, tombstones included. `since=0` is a full snapshot. If there's nothing new and `wait>0`, the server holds the request up to `min(S,25)` seconds and answers as soon as something changes (use a condvar). This is how agent edits show up on the phone within a second.
-- `POST /v1/mutations` takes `{"mutations":[{"table":"foods|entries|goals","op":"upsert|delete","row":{...}}]}` and returns `{"version":N,"applied":k}`. It's idempotent, and last writer wins by `updated_at`: a mutation older than the stored row is ignored. Recipe nutrients are recomputed on the server.
+- `GET /v1/sync?since=V&wait=S` returns `{"version": N, "foods":[...], "entries":[...], "goals":[...], "health_days":[...], "workouts":[...], "routines":[...]}` with every row whose `version > V`, tombstones included. `since=0` is a full snapshot. If there's nothing new and `wait>0`, the server holds the request up to `min(S,25)` seconds and answers as soon as something changes (use a condvar). This is how agent edits show up on the phone within a second.
+- `POST /v1/mutations` takes `{"mutations":[{"table":"foods|entries|goals|workouts|routines","op":"upsert|delete","row":{...}}]}` and returns `{"version":N,"applied":k}`. It's idempotent, and last writer wins by `updated_at`: a mutation older than the stored row is ignored. Recipe nutrients are recomputed on the server.
 - `GET /v1/search?q=...&limit=25` merges the user's own foods (favorites and frequently logged first), the catalog and Open Food Facts text search (with a short timeout; skip it if that's slow), and returns `{"results":[Food]}`. Catalog and OFF results come back as Food objects with `id: null`, `source_ref` set, `serving` set to the first USDA portion or 100 g, and `portions` filled in. The client upserts one with a new id when it's logged, and the server dedupes foods by `source_ref`, returning the existing id.
 - `GET /v1/barcode/{code}` returns `{"food": Food}` or a 404. It looks in the user's foods, then the OFF cache, then OFF. A food found this way is saved into `foods`, so it syncs and becomes a recent.
 - `GET /v1/suggest?meal=lunch&day=...` returns `{"recents":[Food],"frequent":[Food],"yesterday":[Entry]}` for one-tap logging. Frequent is weighted by time of day.
@@ -148,6 +174,7 @@ food food list [--favorites] | food food fav <id> | food food rm <id>
 food recipe add --json < recipe.json      # components by food id, source_ref, or catalog query plus grams
 food goals [--json] | food goals set key=val... | food goals plan cut|maintain|bulk | food goals auto | food goals manual
 food report [--days 7]                    # averages, adherence, weakest micronutrients, protein and kcal trends
+food workout [list] [--date D | --from D --to D] | food workout add --json < workout.json | food workout rm <id>...
 food health-refresh                       # pull from `health query`, push health_days and profile, recompute goals
 food health import [FILE] | food goals profile key=val...   # health data or body facts without a health server
 food query "SELECT ..."                   # read-only SQL for anything else
@@ -230,6 +257,7 @@ What the server does beyond, or more precisely than, the contract above. All of 
 - **`health_days`** from `food health refresh` pick one source per day for active and basal energy, steps and exercise (the owner's Watch, then any Watch, then an iPhone, then other apps; other people's devices are skipped), and the day's last weighing for weight. The owner is `health_owner`, else the possessive name ("X’s Apple Watch") with the most Watch days. Only changed days get a new version.
 - **`GET /v1/search`** takes `off=0` to skip Open Food Facts (otherwise a 1.5 s budget, via search.openfoodfacts.org). OFF fills whatever room is left, and keeps a fifth of `limit` even when USDA fills it. The user's foods carry `times_logged`; catalog results also carry `category` and `dataset` (`foundation`, `sr_legacy`, `survey`). Catalog search takes the foods matching every word (a cooking word such as "grilled" also matches its near-synonyms like "broiled" or "roasted", and may be left out when nothing has it), else every word with the last as a prefix, else any word, and dedupes repeated names. It then ranks them so the plainest name wins: each query word missing from the name costs a lot, and each extra word costs by kind (sauces, "with ...", brands, fast food, baby food, canned, dry mixes and dishes like salad or sandwich a lot; plain describers like "raw", "enriched", "without salt" or "no added fat" very little; a query word negated, as in "Pizza, no cheese", a lot). Extra words in the first comma segment ("Rice crackers") and a first word the query didn't name ("Pepper, banana, raw") cost more, each comma segment a little, and survey (FNDDS) foods a little more than Foundation and SR Legacy, so "banana raw" is SR Legacy's "Bananas, raw" while a dish only the survey has still wins there.
 - **`GET /v1/barcode/{code}`** answers 400 for anything but 6 to 14 digits and 502 when OFF can't be reached (not cached). Barcodes match with leading zeros ignored, so UPC-A and EAN-13 forms find the same food. OFF foods: one serving is OFF's `serving_quantity` when it has one, else 100 g.
+- **Workouts and routines** take the same checks as other rows: `exercises`, `sets` and `sessions` must be lists of objects, and `weight_kg`, `reps`, `target`, `rest_s`, `increment_kg`, `stretch_s` and a routine exercise's `sets` must be numbers from 0 to 1e9; `started_at` and `ended_at` are checked like `created_at`. A workout without a real `day` gets the day of `started_at` (which defaults to `updated_at`), and one without a `name` is "Workout" (a routine "Routine"). `food workout` prints each workout with its done sets grouped by weight (kg, with lb); `food workout add` fills in a new id, now, today (or `"date"`) and `source: "agent"`, and replaces the whole row.
 - **`GET /v1/suggest`** also returns the `meal` it used. Frequent foods are scored over 90 days by same meal (0.6) plus closeness to the current time of day (0.4), halving every 30 days.
 - **`GET /v1/meta`** also has a `limit` flag per nutrient, `meals`, `groups` and `timezone`.
 - **CLI logging:** nutrient flags are per serving and multiplied by `--servings` (default 1). An item logged by name is also saved as a food with `source: "agent"` and `source_ref: "agent:<name-slug>"` (kind `quick` if it only has kcal and macros), so the app can log it again in one tap; logging that name again updates it. Entry ids can be given as a unique prefix of 4+ characters. `food log` prints one line per entry (id prefix, the matched name, size, kcal and protein, then the `source_ref` and, for a catalog item, the query it was matched from) and the day's kcal and protein against target, for a batch too; `--json-out` (or `--json` on a single-item log) prints the full reply instead: every entry and the whole day. A flag a command doesn't take is an error, and usage errors point at that command's `--help`. Extras beyond the list above: `food suggest [--meal M]`, `food search --limit N --no-off`, `food log --brand B`, `food edit --note T` and nutrient flags on `food edit`, `food food fav <id> --off`.

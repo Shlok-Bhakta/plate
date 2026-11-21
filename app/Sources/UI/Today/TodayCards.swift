@@ -1,4 +1,4 @@
-// DESIGN 4.1 water card, nutrients insight line, and health tiles.
+// DESIGN 4.1 water row and the nutrients insight line.
 import SwiftUI
 
 struct WaterCard: View {
@@ -11,25 +11,22 @@ struct WaterCard: View {
     var body: some View {
         let progress = Fmt.waterProgress(ml, goal: goalMl, units)
         let quick = units.water.quickAdds
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Water").font(.headline)
-                Spacer()
+        HStack(spacing: 10) {
+            Image(systemName: "drop.fill").font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.water)
+            VStack(alignment: .leading, spacing: 5) {
                 Text(TwoTone(progress.value, progress.rest))
-                    .numberFont(17, .semibold, relativeTo: .headline)
+                    .numberFont(15, .semibold, relativeTo: .subheadline)
                     .contentTransition(.numericText(value: ml))
-            }
-            HStack(spacing: 10) {
-                CapsuleBar(fraction: ml / max(goalMl, 1), height: 10, fill: Palette.water)
+                    .lineLimit(1)
+                CapsuleBar(fraction: ml / max(goalMl, 1), height: 6, fill: Palette.water)
                     .animation(Motion.log, value: ml)
-                waterButton(quick[0])
-                    .overlay(alignment: .top) {
-                        ZStack { ForEach(drops, id: \.self) { _ in FloatingDrop() } }.allowsHitTesting(false)
-                    }
-                waterButton(quick[1])
             }
+            waterButton(quick[0])
+                .overlay(alignment: .top) {
+                    ZStack { ForEach(drops, id: \.self) { _ in FloatingDrop() } }.allowsHitTesting(false)
+                }
+            waterButton(quick[1])
         }
-        .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(units.water == .ml ? "Water, \(Fmt.liters(ml)) of \(Fmt.liters(goalMl, decimals: 1)) liters"
                             : "Water, \(progress.value) of \(Fmt.volumeValue(goalMl, units)) fluid ounces")
@@ -43,15 +40,15 @@ struct WaterCard: View {
             }
         } label: {
             Text("+\(Fmt.whole(amount))")
-                .numberFont(15, .semibold, relativeTo: .subheadline)
-                .padding(.horizontal, 4)
-                .frame(minHeight: 22)
+                .numberFont(16, .semibold, relativeTo: .subheadline)
+                .padding(.horizontal, 6)
+                .frame(minHeight: 30)
         } primaryAction: {
             add(amount)
         }
         .buttonStyle(.bordered)
         .buttonBorderShape(.capsule)
-        .controlSize(.small)
+        .controlSize(.regular)
         .tint(Palette.water)
         .accessibilityLabel("Add \(Fmt.whole(amount)) \(units.water.spoken)")
     }
@@ -133,38 +130,5 @@ struct NutrientsInsightCard: View {
 
     private func shortName(_ info: NutrientInfo) -> String {
         info.name.replacingOccurrences(of: #" \(.*\)"#, with: "", options: .regularExpression)
-    }
-}
-
-struct HealthTiles: View {
-    var day: String
-    @Environment(Store.self) private var store
-    @Environment(Router.self) private var router
-    @Environment(\.units) private var units
-
-    var body: some View {
-        let h = store.healthDay(day)
-        let weight = day == Days.today ? store.latestWeight?.kg : h?.weightKg
-        HStack(spacing: 12) {
-            tile("weight") {
-                StatTile(label: "Weight", value: weight.map { Fmt.bodyWeightValue($0, units) } ?? Fmt.missing,
-                         unit: units.weight.symbol, detail: Fmt.weightRate(store.weeklyWeightRate, units))
-            }
-            tile("active") {
-                StatTile(label: "Active", value: h?.activeKcal.map(Fmt.whole) ?? Fmt.missing, unit: "kcal")
-            }
-            tile("steps") {
-                StatTile(label: "Steps", value: h?.steps.map(Fmt.whole) ?? Fmt.missing)
-            }
-        }
-        .dayShifted()
-    }
-
-    private func tile<C: View>(_ focus: String, @ViewBuilder _ content: () -> C) -> some View {
-        Button {
-            router.trendsFocus = focus
-            router.tab = .trends
-        } label: { content() }
-            .buttonStyle(.plain)
     }
 }

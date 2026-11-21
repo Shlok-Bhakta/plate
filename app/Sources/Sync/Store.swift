@@ -58,6 +58,10 @@ final class Store {
     private(set) var foodList: [Food] = []
     /// Distinct recent entries (by food or name), newest first; templates for one-tap re-logging.
     private(set) var recentEntries: [Entry] = []
+    /// Live workouts, newest first.
+    private(set) var workouts: [Workout] = []
+    /// Live routines, oldest first.
+    private(set) var routines: [Routine] = []
 
     private(set) var pendingCount = 0
     private(set) var isOnline = true
@@ -79,10 +83,13 @@ final class Store {
 
     // MARK: Internal state
 
-    @ObservationIgnored private var db = LocalDatabase()
+    // `db` and `usage` stay observed: lookups such as `entry(id:)` and `usage(of:)` read them directly, and a
+    // view showing one row (Entry edit's servings stepper, the workout screen) must redraw when it's saved.
+    // Ignoring them made a saved change invisible until something else redrew the view.
+    private var db = LocalDatabase()
     @ObservationIgnored private var outbox = Outbox()
     @ObservationIgnored private var entriesByDay: [String: [String]] = [:]
-    @ObservationIgnored private var usage: [String: (count: Int, meals: [Meal: Int], last: Entry)] = [:]
+    private var usage: [String: (count: Int, meals: [Meal: Int], last: Entry)] = [:]
     @ObservationIgnored private var inFlight: Set<UUID> = []
     @ObservationIgnored private var flushing = false
     /// Bumped by connect and sign-out, so a sync that was in flight for the old server is dropped.
@@ -227,7 +234,36 @@ final class Store {
         }.prefix(limit).map { $0 }
     }
 
+    func workout(id: String?) -> Workout? { id.flatMap { id in workouts.first { $0.id == id } } }
+    func routine(id: String?) -> Routine? { id.flatMap { id in routines.first { $0.id == id } } }
+    /// A day's workouts, Plate's and Apple Health's copies, newest first.
+    func workouts(on day: String) -> [Workout] { workouts.filter { $0.day == day } }
+
+    /// The day's active energy (Health's total, else its Watch workouts'), against what the goal assumes, and
+    /// the day's weigh-in.
+    func activity(for day: String) -> DayActivity {
+        let h = healthDays[day]
+        let watch = workouts(on: day).compactMap { $0.isFromHealth ? $0.activeKcal : nil }
+        return DayActivity(activeKcal: h?.activeKcal ?? (watch.isEmpty ? nil : watch.reduce(0, +)),
+                           activeGoal: goals?.basis?.activeKcalAvg14, weightKg: h?.weightKg)
+    }
+
+    /// The newest workout that hasn't been finished.
+    var activeWorkout: Workout? { workouts.first(where: \.isActive) }
+
     // MARK: - Writing (optimistic)
+
+    /// A food as it is now, for a screen showing an earlier copy (a search result, a detail screen opened
+    /// before an edit): by id, else a saved copy with the same source_ref (a catalog result logged since).
+    /// nil when it was deleted.
+    func live(_ food: Food) -> Food? {
+        if let id = food.id {
+            if let f = self.food(id: id) { return f }
+            if db.isDeletedFood(id) { return nil }
+        }
+        if let ref = food.sourceRef, let f = foodList.first(where: { $0.sourceRef == ref }) { return f }
+        return food
+    }
 
     /// Saves an unsaved search result (id nil) as a food, reusing an existing one with the same source_ref.
     /// Returns nil for a deleted food: a stale detail screen must not bring it back.
@@ -370,6 +406,51 @@ final class Store {
         db.put(f)
         enqueue(.delete(.foods, id: id, at: f.updatedAt))
         rebuildFoods()
+        afterWrite()
+    }
+
+    /// Saves a workout as it is (every set tapped saves the whole row; the outbox keeps only the newest copy).
+    func save(workout: Workout) {
+        var w = workout
+        w.deleted = false
+        w.updatedAt = max(nowMs(), (db.workouts[w.id]?.updatedAt ?? 0) + 1)
+        db.workouts[w.id] = w
+        enqueue(.upsert(.workouts, w))
+        rebuildTraining()
+        afterWrite()
+    }
+
+    /// Returns the deleted workout, for Undo (`save(workout:)` brings it back).
+    @discardableResult
+    func deleteWorkout(id: String) -> Workout? {
+        guard var w = db.workouts[id], !w.deleted else { return nil }
+        let live = w
+        w.deleted = true
+        w.updatedAt = max(nowMs(), w.updatedAt + 1)
+        db.workouts[id] = w
+        enqueue(.delete(.workouts, id: id, at: w.updatedAt))
+        rebuildTraining()
+        afterWrite()
+        return live
+    }
+
+    func save(routine: Routine) {
+        var r = routine
+        r.deleted = false
+        r.updatedAt = max(nowMs(), (db.routines[r.id]?.updatedAt ?? 0) + 1)
+        db.routines[r.id] = r
+        enqueue(.upsert(.routines, r))
+        rebuildTraining()
+        afterWrite()
+    }
+
+    func deleteRoutine(id: String) {
+        guard var r = db.routines[id], !r.deleted else { return }
+        r.deleted = true
+        r.updatedAt = max(nowMs(), r.updatedAt + 1)
+        db.routines[id] = r
+        enqueue(.delete(.routines, id: id, at: r.updatedAt))
+        rebuildTraining()
         afterWrite()
     }
 
@@ -613,6 +694,8 @@ final class Store {
         case Table.foods.rawValue: db.foods[id]?.name
         case Table.entries.rawValue: db.entries[id]?.name
         case Table.goals.rawValue: "goals"
+        case Table.workouts.rawValue: db.workouts[id]?.name
+        case Table.routines.rawValue: db.routines[id]?.name
         default: nil
         }
     }
@@ -766,6 +849,7 @@ final class Store {
             onLogChange?()
         }
         if result.healthChanged { healthDays = db.healthDays.filter { !$0.value.deleted } }
+        if result.trainingChanged { rebuildTraining() }
         if !wasEmpty && !result.arrivedEntryIDs.isEmpty {
             let now = Date()
             for id in result.arrivedEntryIDs { arrivals[id] = now }
@@ -811,7 +895,14 @@ final class Store {
         pendingCount = outbox.count
         rebuildUsage()
         rebuildFoods()
+        rebuildTraining()
         onLogChange?()
+    }
+
+    private func rebuildTraining() {
+        workouts = db.workouts.values.filter { !$0.deleted }.sorted { $0.startedAt > $1.startedAt }
+        routines = db.routines.values.filter { !$0.deleted }
+            .sorted { ($0.createdAt, $0.name) < ($1.createdAt, $1.name) }
     }
 
     private func refresh(days: Set<String>) {
@@ -822,6 +913,7 @@ final class Store {
         for day in days { s[day] = DaySummary(day: day, entries: (entriesByDay[day] ?? []).compactMap { db.entries[$0] }) }
         summaries = s
         rebuildUsage()
+        rebuildFoods() // its order follows how often each food is logged
         onLogChange?()
     }
 

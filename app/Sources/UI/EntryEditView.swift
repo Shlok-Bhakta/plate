@@ -33,6 +33,7 @@ private struct EntryEditForm: View {
     @State private var note = ""
     @State private var quick: [String: String] = [:]
     @State private var openFood = false
+    @FocusState private var noteFocused: Bool
 
     private let macroKeys = ["kcal", "protein", "carbs", "fat"]
 
@@ -68,6 +69,7 @@ private struct EntryEditForm: View {
                 HStack {
                     Text("Note")
                     TextField("Add a note", text: $note)
+                        .focused($noteFocused)
                         .multilineTextAlignment(.trailing)
                         .foregroundStyle(.secondary)
                         .onSubmit { saveNote() }
@@ -127,6 +129,14 @@ private struct EntryEditForm: View {
         .onAppear {
             note = entry.note ?? ""
             for k in macroKeys { quick[k] = entry.nutrients[k].map(Fmt.trim) ?? "" }
+        }
+        // A note or macros changed elsewhere (sync, the agent) while this is open: show them, so closing it
+        // doesn't save the old text back. A field being typed in keeps what's typed.
+        .onChange(of: entry.note) { _, n in if !noteFocused { note = n ?? "" } }
+        .onChange(of: entry.nutrients) { _, n in
+            for k in macroKeys where Double((quick[k] ?? "").replacingOccurrences(of: ",", with: ".")) != n[k] {
+                quick[k] = n[k].map(Fmt.trim) ?? ""
+            }
         }
         .onDisappear { saveNote() }
     }

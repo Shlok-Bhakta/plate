@@ -16,6 +16,7 @@ const STEPS: &str = "HKQuantityTypeIdentifierStepCount";
 const EXERCISE: &str = "HKQuantityTypeIdentifierAppleExerciseTime";
 const WEIGHT: &str = "HKQuantityTypeIdentifierBodyMass";
 const HEIGHT: &str = "HKQuantityTypeIdentifierHeight";
+const HEART_RATE: &str = "HKQuantityTypeIdentifierHeartRate";
 
 /// A sample's local day, from its own offset, or the configured zone's standard offset (the
 /// smaller of January's and July's) for samples without one.
@@ -76,6 +77,92 @@ fn kcal(value: f64, unit: &str) -> Option<f64> {
         "cal" => Some(value / 1000.0),
         _ => None,
     }
+}
+
+fn metres(value: f64, unit: &str) -> Option<f64> {
+    Some(match unit {
+        "m" => value,
+        "km" => value * 1000.0,
+        "mi" => value * 1609.344,
+        "yd" => value * 0.9144,
+        "ft" => value * 0.3048,
+        _ => return None,
+    })
+}
+
+/// "HKWorkoutActivityTypeTraditionalStrengthTraining" -> "Traditional Strength Training".
+pub fn activity_name(kind: &str) -> String {
+    let short = kind.strip_prefix("HKWorkoutActivityType").unwrap_or(kind);
+    match short {
+        "" => return "Workout".into(),
+        "HighIntensityIntervalTraining" => return "HIIT".into(),
+        _ => {}
+    }
+    let mut out = String::new();
+    for (i, c) in short.chars().enumerate() {
+        if i > 0 && c.is_uppercase() {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A stable id for a Health workout (FNV-1a over the health server's unique key), so pulling it
+/// again updates the same row instead of adding one.
+fn workout_id(kind: &str, start: &str, end: &str, source: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in [kind, start, end, source].join("\u{1f}").bytes() {
+        hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("health-{hash:016x}")
+}
+
+/// Apple Health workouts as Plate workout rows with `source: "health"`: the activity, times,
+/// active energy, heart rate and distance, and no exercises. Another person's devices are skipped,
+/// and when two apps recorded the same session (they overlap by more than half the shorter one)
+/// only the better-ranked source's copy is kept.
+fn health_workouts(from: &str, local: &str, owner: Option<&str>) -> Result<Vec<Value>, String> {
+    let rows = health_query(&format!(
+        "SELECT activity_type, start_at, end_at, {local} AS day,
+                CAST(strftime('%s', start_at) AS INTEGER) * 1000 AS start_ms, CAST(strftime('%s', end_at) AS INTEGER) * 1000 AS end_ms,
+                distance, distance_unit, energy, energy_unit, statistics, source, device
+         FROM workouts WHERE start_at >= '{from}' ORDER BY start_at"))?;
+    let mut kept: Vec<(u8, Value)> = Vec::new();
+    for row in rows {
+        let text = |k: &str| row[k].as_str().unwrap_or("").to_string();
+        let (kind, source) = (text("activity_type"), text("source"));
+        let (Some(start), Some(end), Some(day)) = (row["start_ms"].as_i64(), row["end_ms"].as_i64(), row["day"].as_str()) else { continue };
+        let Some(rank) = source_rank(&source, owner) else { continue };
+        if end <= start {
+            continue;
+        }
+        let stats: Vec<Value> = row["statistics"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        let heart = stats.iter().find(|s| s["type"] == HEART_RATE);
+        let bpm = |key: &str| heart.and_then(|h| h[key].as_str()).and_then(|v| v.parse::<f64>().ok()).map(f64::round);
+        let energy = row["energy"].as_f64().and_then(|v| kcal(v, row["energy_unit"].as_str().unwrap_or("kcal")));
+        let distance = row["distance"].as_f64().and_then(|v| metres(v, row["distance_unit"].as_str().unwrap_or("")));
+        let workout = json!({
+            "id": workout_id(&kind, &text("start_at"), &text("end_at"), &source),
+            "day": day, "name": activity_name(&kind), "source": "health",
+            "activity": kind.strip_prefix("HKWorkoutActivityType").unwrap_or(&kind),
+            "started_at": start, "ended_at": end, "exercises": [],
+            "active_kcal": energy.map(|k| (k * 10.0).round() / 10.0), "avg_hr": bpm("average"), "max_hr": bpm("maximum"),
+            "distance_m": distance.map(f64::round), "recorded_by": source,
+            "device": row["device"].as_str().filter(|d| !d.is_empty() && !source.contains(d)),
+        });
+        let overlap = |other: &Value| {
+            let (a, b) = (other["started_at"].as_i64().unwrap_or(0), other["ended_at"].as_i64().unwrap_or(0));
+            let shared = end.min(b) - start.max(a);
+            shared * 2 > (end - start).min(b - a)
+        };
+        match kept.iter().position(|(_, other)| overlap(other)) {
+            Some(i) if kept[i].0 <= rank => {}
+            Some(i) => kept[i] = (rank, workout),
+            None => kept.push((rank, workout)),
+        }
+    }
+    Ok(kept.into_iter().map(|(_, w)| w).collect())
 }
 
 /// The owner in a device name such as "Sam’s Apple Watch", if it has one.
@@ -204,8 +291,12 @@ pub fn refresh() -> Result<Value, String> {
     profile["active_through"] = if last_active_day.is_empty() { Value::Null } else { json!(time::add_days(&last_active_day, -1)) };
     let days: Vec<Value> = days.into_values().filter(|d| d["day"].as_str().is_some_and(|day| day >= from_day.as_str())).collect();
     let count = days.len();
-    let reply = call(json!({"cmd": "health", "profile": profile, "days": days}))?;
-    Ok(json!({"profile": profile, "owner": owner, "days_sent": count, "days_written": reply["days_written"], "goals": reply["goals"]}))
+    // Every workout, not just the 400 days: they're few, and the Train tab's history goes back.
+    let workouts = health_workouts("2000-01-01T00:00:00Z", &local, owner.as_deref())?;
+    let workouts_sent = workouts.len();
+    let reply = call(json!({"cmd": "health", "profile": profile, "days": days, "workouts": workouts}))?;
+    Ok(json!({"profile": profile, "owner": owner, "days_sent": count, "days_written": reply["days_written"],
+              "workouts_sent": workouts_sent, "workouts_written": reply["workouts_written"], "goals": reply["goals"]}))
 }
 
 pub fn summary(r: &Value) -> String {
@@ -213,8 +304,8 @@ pub fn summary(r: &Value) -> String {
     let g = &r["goals"];
     let weight = p["weight_kg"].as_f64().map(|w| format!("weight {w} kg on {}", p["weight_day"].as_str().unwrap_or("?"))).unwrap_or_else(|| "no weight from Health".into());
     let n = |v: &Value| v.as_f64().map(|x| format!("{}", x.round() as i64)).unwrap_or_else(|| "?".into());
-    format!("health: {} days sent, {} changed · {weight} · goals {} kcal, {} g protein ({}, {})\n  {}",
-            r["days_sent"], r["days_written"], n(&g["targets"]["kcal"]), n(&g["targets"]["protein"]),
+    format!("health: {} days sent, {} changed · {} workouts, {} changed · {weight} · goals {} kcal, {} g protein ({}, {})\n  {}",
+            r["days_sent"], r["days_written"], r["workouts_sent"], r["workouts_written"], n(&g["targets"]["kcal"]), n(&g["targets"]["protein"]),
             g["mode"].as_str().unwrap_or(""), g["plan"].as_str().unwrap_or(""), g["basis"]["note"].as_str().unwrap_or(""))
 }
 
@@ -247,5 +338,17 @@ mod tests {
         assert!((kg(256.0, "lb").unwrap() - 116.12).abs() < 0.01);
         assert!((cm(6.0833, "ft").unwrap() - 185.42).abs() < 0.01);
         assert_eq!(kcal(4184.0, "kJ"), Some(1000.0));
+    }
+
+    #[test]
+    fn workout_names_and_ids() {
+        assert_eq!(activity_name("HKWorkoutActivityTypeTraditionalStrengthTraining"), "Traditional Strength Training");
+        assert_eq!(activity_name("HKWorkoutActivityTypeElliptical"), "Elliptical");
+        assert_eq!(activity_name("HKWorkoutActivityTypeHighIntensityIntervalTraining"), "HIIT");
+        let id = workout_id("HKWorkoutActivityTypeElliptical", "2026-10-12T23:45:26Z", "2026-10-13T00:27:54Z", "Sam’s Apple Watch");
+        assert_eq!(id, workout_id("HKWorkoutActivityTypeElliptical", "2026-10-12T23:45:26Z", "2026-10-13T00:27:54Z", "Sam’s Apple Watch"));
+        assert!(id.starts_with("health-") && id.len() == 23);
+        assert_ne!(id, workout_id("HKWorkoutActivityTypeElliptical", "2026-10-12T23:45:27Z", "2026-10-13T00:27:54Z", "Sam’s Apple Watch"));
+        assert_eq!(metres(1.0, "km"), Some(1000.0));
     }
 }

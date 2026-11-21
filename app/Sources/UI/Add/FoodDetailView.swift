@@ -35,7 +35,8 @@ struct FoodDetailView: View {
         }
     }
 
-    private var current: Food { store.food(id: savedID ?? food.id) ?? food }
+    /// The food as saved now (a catalog result may have been saved, and favorited, since it was listed).
+    private var current: Food { savedID.flatMap { store.food(id: $0) } ?? store.live(food) ?? food }
     /// Deleted here, in Library, or on another device while this screen was open.
     private var wasDeleted: Bool { store.isDeletedFood(savedID ?? food.id) }
     private var servings: Double { current.servings(amount: amount, unit: unit) }

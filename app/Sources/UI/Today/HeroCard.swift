@@ -1,28 +1,41 @@
-// DESIGN 4.1 hero card (ring, center toggle, subline, 2 × 2 macro grid) and the week strip.
+// DESIGN 4.1 hero card (the day's rings with the center toggle and weigh-in dot, a legend, water, the 2 × 2 macro grid)
+// and the week strip.
 import SwiftUI
 
 struct HeroCard: View {
     var summary: DaySummary
     var goals: Goals?
+    var activity = DayActivity()
+    /// The day's water and its goal: the water row sits under the legend, one tap away.
+    var water: (ml: Double, goalMl: Double)?
     @Binding var showsEaten: Bool
     /// Changes when protein first crosses its goal today.
     var celebration: Int
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(Router.self) private var router
     @State private var appeared = HeroCard.launchAnimated
     @State private var glow = false
-    /// The ring and bars animate from 0 once per launch.
+    /// The rings and bars animate from 0 once per launch.
     nonisolated(unsafe) private static var launchAnimated = false
 
     private var eaten: Double { summary.kcal }
     private var goal: Double? { goals?.kcal }
     private var progress: Double { goal.map { eaten / $0 } ?? 0 }
     private var eatenMode: Bool { showsEaten || goal == nil }
+    private var dashes: [MicroDash] { MicroDash.dashes(summary, goals: goals) }
 
     var body: some View {
-        VStack(spacing: 20) {
-            ring
-            subline
+        let dashes = dashes
+        VStack(spacing: 18) {
+            ring(dashes)
+            legend(dashes)
+            if let water {
+                WaterCard(day: summary.day, ml: water.ml, goalMl: water.goalMl)
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
+                    .background(Palette.water.opacity(0.08), in: .capsule)
+            }
             if let goals {
                 MacroGrid(totals: summary.totals, goals: goals, appeared: appeared, celebration: celebration)
             }
@@ -41,13 +54,12 @@ struct HeroCard: View {
         }
     }
 
-    private var ring: some View {
-        ZStack {
-            ProgressRing(progress: appeared && goal != nil ? progress : 0, lineWidth: 20, glow: glow)
-                .animation(Motion.adapt(Motion.log, reduce: reduceMotion), value: progress)
+    private func ring(_ dashes: [MicroDash]) -> some View {
+        DayRings(kcalProgress: goal != nil ? progress : 0, dashes: dashes, macros: RingSegment.macros(summary.totals, goals: goals),
+                 activity: activity, appeared: appeared, glow: glow) {
             center
         }
-        .frame(width: 188, height: 188)
+        .frame(width: 256, height: 256)
         .contentShape(Circle())
         .onTapGesture {
             guard goal != nil else { return }
@@ -64,7 +76,7 @@ struct HeroCard: View {
         let (value, unit) = centerText
         return VStack(spacing: 0) {
             Text(Fmt.whole(appeared ? value : 0))
-                .numberFont(52, .bold, relativeTo: .largeTitle)
+                .numberFont(46, .bold, relativeTo: .largeTitle)
                 .tracking(-0.5)
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
@@ -72,9 +84,10 @@ struct HeroCard: View {
             Text(unit)
                 .scaledFont(13, .semibold, relativeTo: .footnote)
                 .foregroundStyle(.secondary)
+            WeighInTag(weightKg: activity.weightKg, isToday: summary.day == Days.today)
         }
-        .padding(.horizontal, 28)
-        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+        .frame(maxWidth: 124)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
     }
 
     private var centerText: (Double, String) {
@@ -83,27 +96,52 @@ struct HeroCard: View {
         return (goal - eaten, eaten == 0 ? "kcal to go" : "kcal left")
     }
 
-    @ViewBuilder private var subline: some View {
-        if let goal {
-            let left = goal - eaten
-            let first = eatenMode
-                ? (left >= 0 ? "Left \(Fmt.whole(left))" : "Over \(Fmt.whole(-left))")
-                : "Eaten \(Fmt.whole(eaten))"
-            Text("\(first)   ·   Goal \(Fmt.whole(goal))")
-                .font(.footnote)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .contentTransition(.numericText())
-        } else {
-            Text("Goals sync from the server").font(.footnote).foregroundStyle(.secondary)
+    /// One column per ring: calories against the goal, micronutrients met, active energy.
+    private func legend(_ dashes: [MicroDash]) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            legendItem("Calories", Palette.accent,
+                       goal.map { "\(Fmt.whole(eaten)) / \(Fmt.whole($0))" } ?? "\(Fmt.whole(eaten))")
+            Button { router.todayPath.append(.nutrients(day: summary.day)) } label: {
+                legendItem("Micros", Palette.vitamin,
+                           dashes.isEmpty ? Fmt.missing : "\(dashes.filter(\.isMet).count) / \(dashes.count)", chevron: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens Nutrients")
+            legendItem("Active", Palette.active,
+                       activity.activeKcal.map { "\(Fmt.whole($0)) kcal" } ?? Fmt.missing)
         }
     }
 
+    private func legendItem(_ label: String, _ color: Color, _ value: String, chevron: Bool = false) -> some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 5) {
+                Circle().fill(color).frame(width: 7, height: 7)
+                Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                if chevron { Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary) }
+            }
+            Text(value)
+                .numberFont(15, .semibold, relativeTo: .subheadline)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .contentTransition(.numericText())
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
     private var accessibility: String {
-        guard let goal else { return "\(Fmt.whole(eaten)) calories eaten. Goals sync from the server." }
-        let left = goal - eaten
-        let state = left >= 0 ? "\(Fmt.whole(left)) left" : "\(Fmt.whole(-left)) over"
-        return "Calories, \(Fmt.whole(eaten)) of \(Fmt.whole(goal)) eaten, \(state)"
+        var parts: [String] = []
+        if let goal {
+            let left = goal - eaten
+            let state = left >= 0 ? "\(Fmt.whole(left)) left" : "\(Fmt.whole(-left)) over"
+            parts.append("Calories, \(Fmt.whole(eaten)) of \(Fmt.whole(goal)) eaten, \(state)")
+        } else {
+            parts.append("\(Fmt.whole(eaten)) calories eaten. Goals sync from the server")
+        }
+        if let k = activity.activeKcal { parts.append("\(Fmt.whole(k)) active calories") }
+        parts.append(activity.weightKg == nil ? "not weighed in" : "weighed in")
+        return parts.joined(separator: ". ")
     }
 }
 
@@ -226,7 +264,7 @@ struct WeekStrip: View {
                     HStack(spacing: 0) {
                         ForEach(Days.week(start), id: \.self) { d in
                             DayColumn(day: d, selected: d == day, isToday: d == today, isFuture: d > today,
-                                      progress: progress(d)) {
+                                      progress: progress(d), activity: d > today ? DayActivity() : store.activity(for: d)) {
                                 guard d <= today, d != day else { return }
                                 day = d
                             }
@@ -262,6 +300,7 @@ private struct DayColumn: View {
     var isToday: Bool
     var isFuture: Bool
     var progress: Double
+    var activity: DayActivity
     var action: () -> Void
 
     var body: some View {
@@ -275,8 +314,8 @@ private struct DayColumn: View {
                         .foregroundStyle(selected ? Color.white : (isToday ? Palette.accentInk : Color.primary))
                 }
                 .frame(width: 36, height: 36)
-                ProgressRing(progress: isFuture ? 0 : progress, lineWidth: 3)
-                    .frame(width: 22, height: 22)
+                MiniDayRing(kcalProgress: isFuture ? 0 : progress, activeFraction: activity.activeFraction,
+                            weighed: activity.weightKg != nil)
             }
             .frame(width: 44)
             .padding(.vertical, 4)
@@ -285,7 +324,9 @@ private struct DayColumn: View {
         .buttonStyle(.plain)
         .opacity(isFuture ? 0.3 : 1)
         .disabled(isFuture)
-        .accessibilityLabel("\(Days.title(day)), \(Int(saturating: (progress * 100).rounded())) percent of calories")
+        .accessibilityLabel("\(Days.title(day)), \(Int(saturating: (progress * 100).rounded())) percent of calories"
+                            + (activity.activeKcal.map { ", \(Fmt.whole($0)) active calories" } ?? "")
+                            + (activity.weightKg != nil ? ", weighed in" : ""))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

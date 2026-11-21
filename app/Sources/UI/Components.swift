@@ -157,37 +157,6 @@ struct LogPlusButton: View {
     }
 }
 
-// MARK: - Tiles
-
-/// A health stat tile (DESIGN 4.1): 84 pt, radius 20, 12 pt padding.
-struct StatTile: View {
-    var label: String
-    var value: String
-    var unit: String?
-    var detail: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(label).font(.footnote).foregroundStyle(.secondary)
-            Spacer(minLength: 4)
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(value).numberFont(22, .semibold, relativeTo: .title2)
-                    .foregroundStyle(value == Fmt.missing ? .tertiary : .primary)
-                    .lineLimit(1).minimumScaleFactor(0.7)
-                if let unit, value != Fmt.missing { Text(unit).font(.footnote).foregroundStyle(.secondary) }
-            }
-            if let detail {
-                Text(detail).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
-        .background(Palette.card, in: .rect(cornerRadius: 20, style: .continuous))
-        .accessibilityElement(children: .combine)
-    }
-}
-
 /// An 8 pt dot in a group color followed by a title (section headers in Nutrients).
 struct GroupDot: View {
     var color: Color
