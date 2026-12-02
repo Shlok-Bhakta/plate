@@ -25,11 +25,18 @@ enum Training {
         return (kg / step).rounded() * step
     }
     /// A barbell weight rounded around the bar, since plates change only the weight above it.
-    static func snapBarbell(_ kg: Double, unit: BodyWeightUnit, step: Double, up: Bool = false) -> Double {
+    static func snapBarbell(_ kg: Double, unit: BodyWeightUnit, step: Double, up: Bool = false, down: Bool = false) -> Double {
         let bar = barKg(unit)
         guard step > 0, kg > bar else { return max(kg, bar) }
         let jumps = (kg - bar) / step
-        return bar + (up ? jumps.rounded(.up) : (jumps + 1e-9).rounded()) * step
+        let whole = jumps.rounded()
+        let normalized = abs(jumps - whole) <= 1e-6 ? whole : jumps
+        let snapped = up ? normalized.rounded(.up) : down ? normalized.rounded(.down) : (normalized + 1e-9).rounded()
+        return bar + snapped * step
+    }
+    /// A load below the bar is snapped normally; bar loads are snapped around the empty bar.
+    static func snapWeight(_ kg: Double, unit: BodyWeightUnit, step: Double, up: Bool = false) -> Double {
+        kg < barKg(unit) - 0.01 ? snap(kg, to: step) : snapBarbell(kg, unit: unit, step: step, up: up)
     }
 
     /// Machines use weight stacks rather than an Olympic bar and plates.
@@ -227,12 +234,13 @@ enum Training {
         let machine = isMachine(exercise.name)
         guard let last = lastPerformance(of: exercise.name, in: history) else {
             let kg = exercise.weightKg ?? startingKg(exercise.name, unit)
-            return machine ? kg : snapBarbell(kg, unit: unit, step: loadStepKg(unit, smallestPlate: smallestPlate))
+            return machine ? kg : snapWeight(kg, unit: unit, step: loadStepKg(unit, smallestPlate: smallestPlate))
         }
-        if !machine, let deload = deload(of: exercise.name, in: history, unit: unit, smallestPlate: smallestPlate) { return deload.toKg }
+        if let deload = deload(of: exercise.name, in: history, unit: unit, smallestPlate: smallestPlate,
+                               step: machine ? exercise.incrementKg : nil, barbell: !machine) { return deload.toKg }
         guard last.succeeded else { return last.weightKg }
         let next = last.weightKg + exercise.incrementKg
-        return machine ? next : snapBarbell(next, unit: unit, step: loadStepKg(unit, smallestPlate: smallestPlate), up: exercise.incrementKg > 0)
+        return machine ? next : snapWeight(next, unit: unit, step: loadStepKg(unit, smallestPlate: smallestPlate), up: exercise.incrementKg > 0)
     }
 
     /// Sessions in a row that missed a work set, newest first, at the newest session's weight: Starting
@@ -266,13 +274,15 @@ enum Training {
 
     /// Three sessions stuck at a weight: 10% off, rounded to a loadable weight and at least one jump lighter
     /// (never under the empty bar for a lift on one), to build back up through it.
-    static func deload(of name: String, in workouts: [Workout], unit: BodyWeightUnit, smallestPlate: Double = 0) -> Deload? {
+    static func deload(of name: String, in workouts: [Workout], unit: BodyWeightUnit, smallestPlate: Double = 0,
+                       step customStep: Double? = nil, barbell: Bool = true) -> Deload? {
         guard let stuck = stalls(of: name, in: workouts), stuck.count >= stallsBeforeDeload else { return nil }
-        let kg = stuck.weightKg, step = loadStepKg(unit, smallestPlate: smallestPlate), bar = barKg(unit)
-        var to = kg >= bar - 0.01
-            ? min(snapBarbell(kg * deloadShare, unit: unit, step: step), snapBarbell(kg - step, unit: unit, step: step))
+        let kg = stuck.weightKg, step = customStep ?? loadStepKg(unit, smallestPlate: smallestPlate), bar = barKg(unit)
+        var to = barbell && kg >= bar - 0.01
+            ? min(snapBarbell(kg * deloadShare, unit: unit, step: step),
+                  snapBarbell(kg - step, unit: unit, step: step, down: true))
             : min(snap(kg * deloadShare, to: step), kg - step)
-        if kg >= bar - 0.01 { to = max(to, bar) }
+        if barbell && kg >= bar - 0.01 { to = max(to, bar) }
         guard to > 0.01, to < kg - 0.01 else { return nil }
         return Deload(fromKg: kg, toKg: to, stalls: stuck.count)
     }

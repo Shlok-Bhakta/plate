@@ -1195,6 +1195,10 @@ do {
           "warm-ups use 10 lb loadable jumps")
     check(near(Training.snapBarbell(50 * lb, unit: .lb, step: 10 * lb, up: true), 55 * lb),
           "loadable weights are bar plus whole plate jumps")
+    check(near(Training.snapBarbell(75 * lb, unit: .lb, step: 5 * lb, up: true), 75 * lb),
+          "floating-point noise does not add an extra 5 lb step")
+    check(near(Training.snapBarbell(30.000000000000004, unit: .kg, step: 2.5, up: true), 30),
+          "floating-point noise does not add an extra 2.5 kg step")
 
     // Plates and display.
     check(Training.platesPerSide(135 * lb, unit: .lb).map { $0.plates } == [45], "135 lb is a 45 a side")
@@ -1476,6 +1480,13 @@ do {
     let lbSquat = RoutineExercise(name: "Squat", incrementKg: 5 * UnitFactor.kgPerLb)
     check(near(Training.plannedKg(lbSquat, history: coarseSuccess, unit: .lb, smallestPlate: 5), 55 * UnitFactor.kgPerLb),
           "a positive increment advances to the next loadable bar weight")
+    let seventySuccess = [lift(1, kg: 70 * UnitFactor.kgPerLb, reps: [5, 5, 5])]
+    check(near(Training.plannedKg(lbSquat, history: seventySuccess, unit: .lb), 75 * UnitFactor.kgPerLb),
+          "70 lb plus 5 lb advances to 75 lb")
+    let dumbbell = RoutineExercise(name: "Dumbbell Press", incrementKg: 5 * UnitFactor.kgPerLb)
+    let dumbbellSuccess = [lift(1, "Dumbbell Press", kg: 20 * UnitFactor.kgPerLb, reps: [5, 5, 5])]
+    check(near(Training.plannedKg(dumbbell, history: dumbbellSuccess, unit: .lb), 25 * UnitFactor.kgPerLb),
+          "a sub-bar dumbbell advances without an Olympic-bar floor")
     let coarseMiss = [lift(1, kg: 50 * UnitFactor.kgPerLb, reps: [5, 4, 3])]
     check(near(Training.plannedKg(lbSquat, history: coarseMiss, unit: .lb, smallestPlate: 5), 50 * UnitFactor.kgPerLb),
           "a miss preserves the exact prior weight")
@@ -1483,6 +1494,9 @@ do {
     let pulldownNext = Training.planned(pulldown, history: [lift(1, "Lat Pulldown", kg: 50 * UnitFactor.kgPerLb, reps: [8, 8, 8], target: 8)], unit: .lb, smallestPlate: 5)
     check(near(pulldownNext.workWeightKg, 55 * UnitFactor.kgPerLb) && pulldownNext.warmupSets.isEmpty && Training.isMachine(pulldownNext.name),
           "lat pulldown uses its increment without bar snapping or warm-ups")
+    let pulldownStall = (1...3).map { lift($0, "Lat Pulldown", kg: 50 * UnitFactor.kgPerLb, reps: [8, 8, 6], target: 8) }
+    check(near(Training.plannedKg(pulldown, history: pulldownStall, unit: .lb, smallestPlate: 5), 45 * UnitFactor.kgPerLb),
+          "lat pulldown deloads by its own 5 lb increment")
     let rebuilt = stalled + [lift(1, kg: 92.5, reps: [5, 5, 5])]
     check(Training.deload(of: "Squat", in: rebuilt, unit: .kg) == nil && near(Training.plannedKg(kgSquat, history: rebuilt, unit: .kg), 95),
           "after the deload it climbs again")
@@ -1492,6 +1506,9 @@ do {
     check(near(Training.deload(of: "Squat", in: lbStall, unit: .lb).map { BodyWeightUnit.lb.fromKg($0.toKg) }, 165, 0.01), "185 lb to 165")
     let barStall = (1...3).map { lift($0, kg: 20, reps: [5, 5, 3]) }
     check(Training.deload(of: "Squat", in: barStall, unit: .kg) == nil, "never under the empty bar")
+    let lowBarStall = (1...3).map { lift($0, kg: 27.5, reps: [5, 5, 3]) }
+    check(Training.deload(of: "Squat", in: lowBarStall, unit: .kg, smallestPlate: 2.5)?.toKg == 20,
+          "the deload cap rounds down and stays at least one 5 kg bar step lighter")
     let smallStall = (1...3).map { lift($0, "Curl", kg: 12.5, reps: [8, 6], target: 8) }
     check(Training.deload(of: "Curl", in: smallStall, unit: .kg)?.toKg == 10, "a light lift drops at least one jump")
 
