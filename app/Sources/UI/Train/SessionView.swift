@@ -547,7 +547,7 @@ private struct ExerciseCard: View {
                     }
                 }
             } label: { Label("Rest", systemImage: "timer") }
-            if exercise.kind == .weight && exercise.warmupSets.isEmpty {
+            if exercise.kind == .weight && !Training.isMachine(exercise.name) && exercise.warmupSets.isEmpty {
                 Button { change { e in e.warmup = true; e.sets = Training.warmups(workKg: e.workWeightKg ?? 0, unit: unit, smallestPlate: smallestPlate) + e.sets } } label: {
                     Label("Add warm-up sets", systemImage: "flame")
                 }
