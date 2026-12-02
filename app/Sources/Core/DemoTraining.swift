@@ -18,11 +18,11 @@ extension DemoData {
         let lb = UnitFactor.kgPerLb
         // (days ago, session, top weights in lb by exercise, missed reps on the last work set of an exercise)
         let plan: [(ago: Int, session: Int, lbs: [Double], missed: [Int: Int])] = [
-            (12, 0, [95, 65, 135], [:]),
-            (10, 1, [100, 45, 145], [:]),
-            (7, 0, [105, 70, 155], [:]),
-            (5, 1, [110, 50, 165], [2: 1]),
-            (2, 0, [115, 75, 165], [:]),
+            (12, 0, [95, 65, 135, 70], [:]),
+            (10, 1, [100, 45, 145, 75], [:]),
+            (7, 0, [105, 70, 155, 80], [:]),
+            (5, 1, [110, 50, 165, 85], [2: 1]),
+            (2, 0, [115, 75, 165, 90], [:]),
         ]
         let lifts: [Workout] = plan.enumerated().map { n, p in
             let day = Days.add(-p.ago, to: today)
@@ -31,7 +31,8 @@ extension DemoData {
             var exercises: [WorkoutExercise] = []
             for (i, plan) in routine.sessions[p.session].exercises.enumerated() {
                 let kg = p.lbs[i] * lb
-                var sets = Training.warmups(workKg: kg, unit: .lb) + (0..<plan.sets).map { _ in WorkoutSet(weightKg: kg, target: plan.reps) }
+                var sets = (plan.warmup ? Training.warmups(workKg: kg, unit: .lb) : [])
+                    + (0..<plan.sets).map { _ in WorkoutSet(weightKg: kg, target: plan.reps) }
                 for j in sets.indices {
                     sets[j].reps = sets[j].target
                     sets[j].at = at

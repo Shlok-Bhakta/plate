@@ -201,8 +201,30 @@ struct ProteinCard: View {
                 HeaderValue(attributed: avgText(avg.map(Fmt.grams) ?? Fmt.missing, avg == nil ? "" : " g"))
             }
         } content: {
-            ProteinChart(data: data)
+            VStack(alignment: .leading, spacing: Space.s) {
+                ProteinChart(data: data)
+                if let split = TrendMath.proteinSplit(data.logged, workoutDays: data.workoutDays) {
+                    WorkoutProteinLine(workout: split.workout, rest: split.rest)
+                }
+            }
         }
+    }
+}
+
+/// "Workout days 142 g · rest days 118 g": whether training days get the protein they need, the day's
+/// recovery. Only shown with two or more of each logged in the range.
+private struct WorkoutProteinLine: View {
+    var workout: Double
+    var rest: Double
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "dumbbell.fill").font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.proteinInk)
+            Text("Workout days \(Text("\(Fmt.grams(workout)) g").fontWeight(.semibold)) · rest days \(Text("\(Fmt.grams(rest)) g").fontWeight(.semibold))")
+        }
+        .font(.footnote).foregroundStyle(.secondary).monospacedDigit()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Average protein \(Fmt.grams(workout)) grams on workout days, \(Fmt.grams(rest)) on rest days")
     }
 }
 

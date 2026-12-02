@@ -1095,9 +1095,28 @@ do {
     let lb = UnitFactor.kgPerLb
     let ss = Training.presets(.lb)[0]
     check(ss.sessions.map(\.name) == ["Workout A", "Workout B"], "Starting Strength has A and B")
-    check(ss.sessions[1].exercises.map(\.name) == ["Squat", "Overhead Press", "Deadlift"], "B is squat, press, deadlift")
+    check(ss.sessions[1].exercises.map(\.name) == ["Squat", "Overhead Press", "Deadlift", "Lat Pulldown"],
+          "B has the three lifts and optional pulldowns")
+    check(ss.sessions[0].exercises.map(\.restS) == [120, 90, 120, 90], "Starting Strength's shorter rests")
+    check(ss.sessions.allSatisfy { $0.exercises.last?.sets == 3 && $0.exercises.last?.reps == 8
+          && $0.exercises.last?.incrementKg == 5 * lb && $0.exercises.last?.warmup == false }, "pulldown is 3x8, +5 lb, no bar warm-ups")
     check(near(ss.sessions[0].exercises[2].incrementKg, 10 * lb) && ss.sessions[0].exercises[2].sets == 1, "deadlift: 1×5, +10 lb")
     check(near(Training.presets(.kg)[0].sessions[0].exercises[0].incrementKg, 2.5), "metric jumps are 2.5 kg")
+    let floorWords = ["kneel", "floor", "lie ", "lying", "seated", "hands and knees", "pigeon", "child's pose", "glute bridge"]
+    for kind in StretchKind.allCases {
+        let copy = kind.stretches.map { "\($0.name) \($0.cue)".lowercased() }.joined(separator: " ")
+        check(!floorWords.contains { copy.contains($0) }, "\(kind.title) is standing-only")
+    }
+    check(StretchKind.warmUp.totalSeconds == 300 && StretchKind.coolDown.totalSeconds == 300,
+          "standing warm-up and cool-down are five minutes")
+    check((600...900).contains(StretchKind.mobility.totalSeconds), "standing mobility is 10 to 15 minutes")
+    let bodyweightNames = Set(Training.bodyweight.sessions.flatMap { $0.exercises.map(\.name) })
+    check(["Push-up", "Incline Push-up", "Air Squat", "Reverse Lunge", "Calf Raise", "Wall Sit", "Dead Hang"]
+          .allSatisfy(bodyweightNames.contains), "the bodyweight program offers the expanded standing options")
+    let quickBodyweight = Training.quick15(.bodyweight, unit: .lb, day: "2026-11-20")!
+    check(quickBodyweight.exercises.map(\.name) == ["Incline Push-up", "Air Squat", "Reverse Lunge", "Calf Raise", "Wall Sit", "Dead Hang"],
+          "Quick 15 has the standing bodyweight circuit")
+    check(Training.quick15(.mobility, unit: .lb, day: "2026-11-20") == nil, "Quick 15 mobility opens the guided flow")
 
     // Rows round-trip, keeping unknown fields, and a sparse server row decodes.
     var w = Training.makeWorkout(routine: ss, session: 1, history: [], unit: .lb, day: "2026-11-11", now: 1_790_000_000_000)
@@ -1149,7 +1168,7 @@ do {
     Training.tap(&done.exercises[1].sets[lastPress], now: t)
     check(Training.nextUp(done).map { [$0.exercise, $0.set] } == [2, 0], "next up is the deadlift's first set")
     let rest = Training.rest(done)
-    check(rest?.since == t - 1000 && rest?.afterMissed == true && rest?.targetS == 180 + 120,
+    check(rest?.since == t - 1000 && rest?.afterMissed == true && rest?.targetS == 90 + 120,
           "a missed set rests 2 minutes longer: \(String(describing: rest))")
     done.endedAt = t + 60_000
     check(Training.rest(done) == nil, "no rest once it's finished")
@@ -1171,10 +1190,21 @@ do {
     check(warm.map { Training.weightValue($0.weightKg, .lb) } == ["45", "45", "55", "80", "110"] && warm.map(\.target) == [5, 5, 5, 3, 2],
           "135 lb warm-ups: \(warm.map { Training.weightValue($0.weightKg, .lb) })")
     check(Training.warmups(workKg: 20, unit: .kg).isEmpty, "no warm-ups at the bar")
+    let coarseWarm = Training.warmups(workKg: 135 * lb, unit: .lb, smallestPlate: 5)
+    check(coarseWarm.map { Training.weightValue($0.weightKg, .lb) } == ["45", "45", "50", "80", "110"],
+          "warm-ups use 10 lb loadable jumps")
 
     // Plates and display.
     check(Training.platesPerSide(135 * lb, unit: .lb).map { $0.plates } == [45], "135 lb is a 45 a side")
     check(Training.platesPerSide(65 * lb, unit: .lb).map { $0.plates } == [10], "65 lb is a 10 a side")
+    check(Training.plateBreakdown(70 * lb, unit: .lb) == "Per side: 10 + 2.5",
+          "plate breakdown uses 2.5 lb plates by default")
+    check(Training.plateBreakdown(75 * lb, unit: .lb, smallestPlate: 5) == "Per side: 10 + 5",
+          "plate breakdown uses only available 5 lb plates")
+    check(Training.plateBreakdown(45 * lb, unit: .lb, smallestPlate: 5) == "Empty bar",
+          "the warm-up empty bar is explicit")
+    check(Training.platesPerSide(130 * lb, unit: .lb, smallestPlate: 5).map { $0.left } == 2.5,
+          "plate display reports an unloadable remainder without 2.5s")
     check(Training.platesPerSide(102.5, unit: .kg).map { $0.plates } == [25, 15, 1.25], "102.5 kg: 25, 15, 1.25")
     check(Training.platesPerSide(10, unit: .kg) == nil, "under the bar")
     check(Training.weight(65 * lb, .lb) == "65 lb" && Training.weight(62.5, .kg) == "62.5 kg", "weights to a tenth")
@@ -1183,12 +1213,12 @@ do {
     check(groups.count == 1 && groups[0].sets.map(\.reps) == [5, 5, 4], "history groups sets by weight")
     check(Training.history(of: "squat", in: [done, next]).map(\.reps) == [5], "history counts done sets only")
     let again = Training.again(done, day: "2026-11-14")
-    check(again.id != done.id && again.doneWorkSets == 0 && again.exercises.count == 3, "again: same sets, none done")
+    check(again.id != done.id && again.doneWorkSets == 0 && again.exercises.count == 4, "again: same sets, none done")
 
     // Warm-ups are optional: progress and "done" count work sets, and warm-ups left behind aren't next.
     var b65 = Training.makeWorkout(routine: ss, session: 1, history: [], unit: .lb, day: "2026-11-14", now: 1_790_000_000_000)
     b65.exercises[0] = Training.planned(RoutineExercise(name: "Squat", incrementKg: 5 * lb, weightKg: 65 * lb), history: [], unit: .lb)
-    check(b65.exercises[0].warmupSets.count == 3 && b65.workSetCount == 7, "65 lb squat: 3 warm-ups; 7 work sets in all: \(b65.workSetCount)")
+    check(b65.exercises[0].warmupSets.count == 3 && b65.workSetCount == 10, "65 lb squat: 3 warm-ups; 10 work sets including pulldowns: \(b65.workSetCount)")
     check(Training.nextUp(b65).map { [$0.exercise, $0.set] } == [0, 0], "next is the first warm-up before anything's done")
     Training.tap(&b65.exercises[0].sets[3], now: 1_790_000_010_000)
     check(Training.nextUp(b65).map { [$0.exercise, $0.set] } == [0, 4], "a work set done skips the warm-ups before it")
@@ -1227,6 +1257,43 @@ do {
     check(Training.watchRecordings([watchDemo[0], overlapping])[watchDemo[0].id]?.id == overlapping.id, "an overlap folds in before the server marks it")
     let roundTrip = try! JSONDecoder().decode(Workout.self, from: JSONEncoder().encode(elliptical))
     check(roundTrip.activeKcal == 458 && roundTrip.recordedBy == "Apple Watch", "Health fields survive the cache")
+
+    // The phone's own read of Health workouts: shown until the server's copy arrives, and never twice.
+    func phoneWalk(_ id: String, day: String = "2026-11-14", at start: Int, minutes: Int, by: String = "Sam’s Apple Watch") -> Workout {
+        var w = Workout(id: "phone-" + id, day: day, name: "Walking", startedAt: start)
+        w.endedAt = start + minutes * 60_000
+        w.source = "health"
+        w.extra = ["activity": .string("Walking"), "recorded_by": .string(by), "active_kcal": .number(713)]
+        return w
+    }
+    let walkStart = watchDemo.map { $0.endedAt ?? $0.startedAt }.max()! + 3_600_000
+    let walk = phoneWalk("walk", at: walkStart, minutes: 102)
+    check(walk.isFromPhone && !elliptical.isFromPhone, "a phone read is marked as one")
+    let shown = Training.withPhoneWorkouts(watchDemo, phone: [walk])
+    check(shown.count == watchDemo.count + 1 && shown.first?.id == walk.id, "a walk the server hasn't copied yet shows, newest first")
+    var serverWalk = walk
+    serverWalk.id = "health-walk"
+    serverWalk.startedAt += 1000
+    check(Training.withPhoneWorkouts(watchDemo + [serverWalk], phone: [walk]).filter { $0.name == "Walking" }.map(\.id) == ["health-walk"],
+          "once the server's copy arrives, the phone's goes")
+    serverWalk.deleted = true
+    check(!Training.withPhoneWorkouts([serverWalk], phone: [walk]).contains { $0.name == "Walking" }, "a hidden copy stays hidden")
+    let strava = phoneWalk("strava", at: walkStart + 60_000, minutes: 100, by: "Strava")
+    check(Training.withPhoneWorkouts([], phone: [strava, walk]).map(\.id) == [walk.id], "two apps recording one walk: the Watch's")
+    let later = phoneWalk("later", at: walk.endedAt! + 600_000, minutes: 20)
+    check(Training.withPhoneWorkouts([], phone: [walk, later]).count == 2, "back-to-back walks are two")
+    check(Training.withPhoneWorkouts(watchDemo, phone: []) == watchDemo.filter { !$0.deleted }, "no phone reads: the synced rows as they were")
+    check(Training.activityTitle("TraditionalStrengthTraining") == "Traditional Strength Training"
+          && Training.activityTitle("HighIntensityIntervalTraining") == "HIIT" && Training.activityTitle("") == "Workout"
+          && Training.activityTitle("Walking") == "Walking", "activity names as the server writes them")
+
+    // The last few days' newest Watch workout, for Today before anything's done.
+    let saturday = phoneWalk("sat", day: "2026-11-28", at: 1_795_895_373_000, minutes: 102)
+    check(Training.recentHealthWorkout(before: "2026-11-30", in: [saturday])?.id == saturday.id, "Saturday's walk on Monday")
+    check(Training.recentHealthWorkout(before: "2026-12-02", in: [saturday]) == nil, "not four days on")
+    check(Training.recentHealthWorkout(before: "2026-11-28", in: [saturday]) == nil, "not on its own day (it's in the day's list)")
+    check(Training.recentHealthWorkout(before: "2026-11-15", in: watchDemo)?.id == "health-demo-elliptical",
+          "a Watch recording of a lift isn't a workout of its own")
 
     // Sync: workouts and routines merge last-writer-wins, survive the cache file, and are re-sent on a reset.
     var db = LocalDatabase()
@@ -1349,6 +1416,78 @@ do {
           "the same name in seconds and in reps is two trends")
     let repeated = Training.again(test, history: [test], day: "2026-11-20")
     check(repeated.exercises[0].sets[0].target == 20 && repeated.exercises[0].sets[0].reps == nil, "Again aims at the best so far")
+}
+
+// MARK: Records, deloads and strength
+
+do {
+    func lift(_ ago: Int, _ name: String = "Squat", kg: Double, reps: [Int], target: Int = 5, warmup: WorkoutSet? = nil,
+              id: String? = nil) -> Workout {
+        let sets = (warmup.map { [$0] } ?? []) + reps.map { WorkoutSet(weightKg: kg, target: target, reps: $0, at: 1) }
+        var w = Workout(id: id ?? UUID().uuidString, day: Days.add(-ago, to: "2026-11-20"), name: "W",
+                        startedAt: 1_790_000_000_000 - ago * 86_400_000, exercises: [WorkoutExercise(name: name, sets: sets)])
+        w.endedAt = w.startedAt + 1
+        return w
+    }
+    check(near(Training.e1RM(100, reps: 5), 116.667) && Training.e1RM(100, reps: 1) == 100, "Epley, a single is itself")
+    check(Training.e1RM(100, reps: 13) == nil && Training.e1RM(100, reps: 0) == nil && Training.e1RM(0, reps: 5) == nil,
+          "no estimate past 12 reps, for nothing, or with no weight")
+
+    // Records: never beaten at this weight for these reps.
+    let base = lift(10, kg: 100, reps: [5, 5, 5])
+    check(Training.records(in: base, history: [base]).isEmpty, "a lift's first session is its baseline")
+    let heavier = lift(5, kg: 102.5, reps: [5, 5, 3], warmup: WorkoutSet(weightKg: 20, target: 5, warmup: true, reps: 5, at: 1))
+    check(Training.records(in: heavier, history: [base, heavier]) == [Training.SetRef(exercise: 0, set: 1)],
+          "the first heavier set; the sets after it don't beat it, and warm-ups never count")
+    check(Training.records(in: lift(4, kg: 100, reps: [6]), history: [base]).count == 1, "more reps at a weight")
+    check(Training.records(in: lift(4, kg: 100, reps: [5]), history: [base]).isEmpty, "matching it isn't a record")
+    check(Training.records(in: lift(4, kg: 70, reps: [12]), history: [base]).isEmpty, "under 80% of the heaviest doesn't count")
+    check(Training.records(in: lift(4, "Bench Press", kg: 60, reps: [5]), history: [base]).isEmpty, "each lift on its own")
+    check(Training.records(in: base, history: [base, heavier]).isEmpty, "a later workout doesn't take an earlier record away")
+    var pushups = lift(4, kg: 100, reps: [6])
+    pushups.exercises[0].kind = .bodyweight
+    check(Training.records(in: pushups, history: [base]).isEmpty, "bodyweight sets have their own bests")
+
+    // Stalls and deloads.
+    let kgSquat = RoutineExercise(name: "Squat", sets: 3, reps: 5, incrementKg: 2.5)
+    let stalled = [lift(9, kg: 100, reps: [5, 5, 5]), lift(7, kg: 102.5, reps: [5, 4, 3]), lift(5, kg: 102.5, reps: [5, 5, 4]),
+                   lift(3, kg: 102.5, reps: [4, 4, 4])]
+    check(Training.stalls(of: "squat", in: stalled).map { $0.count } == 3, "three misses in a row at one weight")
+    check(Training.deload(of: "Squat", in: stalled, unit: .kg) == Training.Deload(fromKg: 102.5, toKg: 92.5, stalls: 3),
+          "10% off, to a loadable weight")
+    check(near(Training.plannedKg(kgSquat, history: stalled, unit: .kg), 92.5), "the plan deloads")
+    check(near(Training.plannedKg(kgSquat, history: Array(stalled.prefix(3)), unit: .kg), 102.5), "two misses: the same again")
+    let rebuilt = stalled + [lift(1, kg: 92.5, reps: [5, 5, 5])]
+    check(Training.deload(of: "Squat", in: rebuilt, unit: .kg) == nil && near(Training.plannedKg(kgSquat, history: rebuilt, unit: .kg), 95),
+          "after the deload it climbs again")
+    let mixedWeights = [lift(7, kg: 100, reps: [4]), lift(5, kg: 102.5, reps: [4]), lift(3, kg: 102.5, reps: [4])]
+    check(Training.deload(of: "Squat", in: mixedWeights, unit: .kg) == nil, "misses at another weight don't add up")
+    let lbStall = (1...3).map { lift($0, kg: 185 * UnitFactor.kgPerLb, reps: [5, 5, 3]) }
+    check(near(Training.deload(of: "Squat", in: lbStall, unit: .lb).map { BodyWeightUnit.lb.fromKg($0.toKg) }, 165, 0.01), "185 lb to 165")
+    let barStall = (1...3).map { lift($0, kg: 20, reps: [5, 5, 3]) }
+    check(Training.deload(of: "Squat", in: barStall, unit: .kg) == nil, "never under the empty bar")
+    let smallStall = (1...3).map { lift($0, "Curl", kg: 12.5, reps: [8, 6], target: 8) }
+    check(Training.deload(of: "Curl", in: smallStall, unit: .kg)?.toKg == 10, "a light lift drops at least one jump")
+
+    // Strength over time.
+    let bench = [lift(8, "Bench Press", kg: 60, reps: [5]), lift(2, "Bench Press", kg: 65, reps: [5, 15])]
+    let lifts = Training.liftProgress(in: stalled + bench)
+    check(lifts.map(\.name) == ["Squat", "Bench Press"], "the most-trained lift first")
+    check(near(lifts[0].first.e1RMKg, 116.667) && lifts[0].points.count == 4 && near(lifts[0].bestKg, 119.583), "best set each session")
+    check(near(lifts[1].changeKg, 5 * 7 / 6, 0.01) && lifts[1].latest.reps == 5, "15 reps don't estimate a max")
+    check(near(lifts[0].perBodyweight(85), 119.583 / 85) && lifts[0].perBodyweight(nil) == nil, "against body weight")
+
+    // Protein on workout days and rest days.
+    var watch = Workout(day: "2026-11-03", name: "Elliptical")
+    watch.source = "health"
+    let empty = Workout(day: "2026-11-04", name: "W", exercises: [WorkoutExercise(name: "Squat", sets: [WorkoutSet(weightKg: 60, target: 5)])])
+    let days = Training.workoutDays([lift(0, kg: 60, reps: [5]), watch, empty])
+    check(days == ["2026-11-20", "2026-11-03"], "a done set or a Watch workout; a workout with nothing done isn't one")
+    let p = [trendDay("2026-11-20", [["protein": 160]]), trendDay("2026-11-03", [["protein": 140]]),
+             trendDay("2026-11-04", [["protein": 100]]), trendDay("2026-11-05", [["protein": 120]])]
+    let split = TrendMath.proteinSplit(p, workoutDays: days)
+    check(near(split?.workout, 150) && near(split?.rest, 110), "averages on each")
+    check(TrendMath.proteinSplit(Array(p.prefix(3)), workoutDays: days) == nil, "two of each, or nothing")
 }
 
 print("\(checks - failures)/\(checks) checks passed")

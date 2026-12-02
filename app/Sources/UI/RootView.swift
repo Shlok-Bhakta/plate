@@ -3,7 +3,7 @@
 // and the guided stretches.
 import SwiftUI
 
-enum AppTab: Hashable { case today, trends, library, search }
+enum AppTab: Hashable { case today, train, trends, library, search }
 
 /// Where the Add sheet starts.
 enum AddStart: Hashable { case search, scanner, quickAdd, create, food(String) }
@@ -94,6 +94,7 @@ struct RootView: View {
             } else {
                 TabView(selection: $router.tab) {
                     Tab("Today", systemImage: "fork.knife", value: AppTab.today) { TodayView() }
+                    Tab("Train", systemImage: "figure.strengthtraining.traditional", value: AppTab.train) { TrainView() }
                     Tab("Trends", systemImage: "chart.xyaxis.line", value: AppTab.trends) { TrendsView() }
                     Tab("Library", systemImage: "books.vertical", value: AppTab.library) { LibraryView() }
                     Tab(value: AppTab.search, role: .search) { SearchTabView() }

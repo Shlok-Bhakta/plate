@@ -378,6 +378,14 @@ enum TrendMath {
         return known.isEmpty ? nil : known.reduce(0, +) / Double(known.count)
     }
 
+    /// Average protein on logged days with a workout and on logged days without, when each has two or more.
+    static func proteinSplit(_ logged: [DaySummary], workoutDays: Set<String>) -> (workout: Double, rest: Double)? {
+        let (trained, rest) = (logged.filter { workoutDays.contains($0.day) }, logged.filter { !workoutDays.contains($0.day) })
+        guard trained.count >= 2, rest.count >= 2, let a = mean(trained.map { $0.totals["protein"] }),
+              let b = mean(rest.map { $0.totals["protein"] }) else { return nil }
+        return (a, b)
+    }
+
     /// Nutrients that sit on Trends' and Today's insight lists: no energy, big macros or water.
     static let insightSkip: Set<String> = ["kcal", "protein", "carbs", "fat", "water"]
 

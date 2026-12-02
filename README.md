@@ -137,15 +137,17 @@ More options, including script builds without an Xcode project, are in [app/READ
   micronutrients, and a daily view of every nutrient against its target.
 - **Live sync, offline first.** The app works offline with an outbox; changes from the CLI appear
   on the phone within about a second.
-- **Exercise on Today.** After the meals, the day's workouts: Apple Watch workouts (from the health
-  server) and lifting in the spirit of LiftLog: Starting Strength or StrongLifts 5×5 (or
+- **Exercise on Today.** Directly below the day summary, the day's workouts: Apple Watch workouts (read on the phone as soon as
+  the Watch saves them, then the health server's copy) with their calories, heart rate and distance, and lifting in the spirit of LiftLog: Starting Strength or StrongLifts 5×5 (or
   your own routine), each session's weights worked out from the last (add 5 lb when every set hit its reps,
-  repeat when one didn't), warm-up sets and plates per side, tap-to-count set bubbles, a rest timer with a
-  "rest's up" notification, and guided warm-up and cool-down stretches. No gym: a Bodyweight program
+  repeat when one didn't, 10% off after three stalls in a row), PRs marked as you set them, editable/skippable warm-up sets, configurable smallest plates, plates per side, tap-to-count set bubbles, a rest timer with a
+  "rest's up" notification, and standing-only guided warm-up and cool-down stretches. No gym: a Bodyweight program
   (push-ups, squats, sit-ups, planks; reps and hold times go up as you hit them) and a bodyweight test
-  every few weeks (max push-ups, a minute of sit-ups and squats, the longest plank), with a hold timer, so
-  Trends shows each one growing from its baseline. Workouts sync like meals, and `food workout` reads and
-  logs them (`food workout progress` for the baselines). Today shows only the selected day.
+  every few weeks (max push-ups, a minute of sit-ups and squats, the longest plank), plus Quick 15 push-up, plank, goblet-squat, expanded bodyweight circuit and 10–15 minute standing-mobility sessions, with a hold timer, so
+  Trends shows each one growing from its baseline. Trends also has each lift's estimated one-rep max over
+  time (and against your body weight), and protein on workout days next to rest days. Workouts sync like
+  meals, and `food workout` reads and logs them (`food workout progress` for the baselines and lifts); `food routine` lists and edits synced routine rest times and increments.
+  A dedicated Train tab keeps Up next, the active workout, Quick 15, routines, plate settings, recent workouts and lift progress together. Today keeps a compact summary for the selected day.
 - **Opt-out meal reminders** that only fire when nothing is logged for that meal yet.
 - **Units** in metric or US, light and dark mode, and alternate app icons.
 

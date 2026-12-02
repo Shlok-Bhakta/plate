@@ -189,6 +189,8 @@ struct Workout: Codable, Hashable, Identifiable, Sendable {
     // An Apple Watch workout copied from the health server by `food health refresh` (SPEC "workouts"):
     // read-only, for showing. Its energy is already in the day's Health active energy, so nothing adds it.
     var isFromHealth: Bool { source == "health" }
+    /// Read from HealthKit on this phone (PhoneWorkouts) and not synced: the server's copy replaces it.
+    var isFromPhone: Bool { isFromHealth && id.hasPrefix("phone-") }
     /// The HealthKit activity without its prefix, such as "Elliptical" or "TraditionalStrengthTraining".
     var activity: String? { extra["activity"]?.string }
     var activeKcal: Double? { extra["active_kcal"]?.double }

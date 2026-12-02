@@ -20,6 +20,7 @@ struct SessionView: View {
     @State private var confirmFinish = false
     @State private var customExercise = false
     @State private var customName = ""
+    @AppStorage(Training.smallestPlateKey) private var smallestPlate = 0.0
     @FocusState private var noteFocused: Bool
 
     /// Read through the store's observed list, so a tap redraws the screen as soon as it's saved.
@@ -78,12 +79,14 @@ struct SessionView: View {
 
     private func content(_ w: Workout) -> some View {
         let next = w.isActive ? Training.nextUp(w) : nil
+        let records = Training.records(in: w, history: store.workouts)
         return ScrollView {
             VStack(alignment: .leading, spacing: Space.m) {
                 header(w)
                 ForEach(Array(w.exercises.enumerated()), id: \.offset) { i, e in
                     ExerciseCard(workout: w, index: i, exercise: e, unit: units.weight,
                                  nextSet: next?.exercise == i ? next?.set : nil,
+                                 records: Set(records.filter { $0.exercise == i }.map(\.set)),
                                  tap: { set in
                                      if e.kind == .hold || e.sets[set].max { effort = EffortTarget(workout: w, exercise: i, set: set) }
                                      else { center.tap(workoutID, exercise: i, set: set) }
@@ -293,7 +296,8 @@ struct SessionView: View {
         let unit = units.weight
         center.update(workoutID) { w in
             guard w.exercises.indices.contains(target.exercise) else { return }
-            Training.setWeight(kg, in: &w.exercises[target.exercise], from: target.set, scope: scope, unit: unit)
+            Training.setWeight(kg, in: &w.exercises[target.exercise], from: target.set, scope: scope, unit: unit,
+                               smallestPlate: smallestPlate)
         }
     }
 }
@@ -380,6 +384,8 @@ private struct ExerciseCard: View {
     var unit: BodyWeightUnit
     /// The set the rest is counting toward, when it's in this exercise.
     var nextSet: Int?
+    /// Its sets that are records.
+    var records: Set<Int> = []
     var tap: (Int) -> Void
     var editWeight: (Int) -> Void
     var change: ((inout WorkoutExercise) -> Void) -> Void
@@ -410,8 +416,11 @@ private struct ExerciseCard: View {
                     HStack(spacing: 6) {
                         Text("Warm-up").font(.caption.weight(.medium)).foregroundStyle(.tertiary)
                         ForEach(indices(warmup: true), id: \.self) { i in
-                            WarmupChip(workSet: exercise.sets[i], weight: Training.weightValue(exercise.sets[i].weightKg, unit)) { tap(i) }
-                                .contextMenu { setMenu(i) }
+                            VStack(spacing: 3) {
+                                WarmupChip(workSet: exercise.sets[i], weight: Training.weightValue(exercise.sets[i].weightKg, unit)) { tap(i) }
+                                    .contextMenu { setMenu(i) }
+                                PlateBreakdownLabel(kg: exercise.sets[i].weightKg, unit: unit)
+                            }
                         }
                     }
                     .padding(.horizontal, Space.m)
@@ -425,9 +434,13 @@ private struct ExerciseCard: View {
                 ForEach(indices(warmup: false), id: \.self) { i in
                     let s = exercise.sets[i]
                     let label = bottomLabel(s)
-                    SetButton(workSet: s, kind: exercise.kind, isNext: nextSet == i, weight: label.value, unit: label.unit,
-                              tap: { tap(i) }, editWeight: exercise.kind == .hold || s.max ? nil : { editWeight(i) })
-                        .contextMenu { setMenu(i) }
+                    VStack(spacing: 3) {
+                        SetButton(workSet: s, kind: exercise.kind, isNext: nextSet == i, isRecord: records.contains(i),
+                                  weight: label.value, unit: label.unit,
+                                  tap: { tap(i) }, editWeight: exercise.kind == .hold || s.max ? nil : { editWeight(i) })
+                            .contextMenu { setMenu(i) }
+                        if exercise.kind == .weight { PlateBreakdownLabel(kg: s.weightKg, unit: unit) }
+                    }
                 }
             }
         }
@@ -477,6 +490,15 @@ private struct ExerciseCard: View {
         if exercise.kind == .hold || s.max {
             Button { tap(i) } label: { Label(exercise.kind == .hold ? "Time or enter it" : "Count it", systemImage: "timer") }
         } else {
+            if s.warmup {
+                Menu("Warm-up reps") {
+                    ForEach(1...10, id: \.self) { r in
+                        Button { change { $0.sets[i].target = r; $0.sets[i].reps = nil; $0.sets[i].at = nil } } label: {
+                            if s.target == r { Label("\(r)", systemImage: "checkmark") } else { Text("\(r)") }
+                        }
+                    }
+                }
+            }
             Menu("Reps") {
                 ForEach(0...max(s.target + 5, 10), id: \.self) { r in
                     Button { change { $0.sets[i].reps = r; if $0.sets[i].at == nil { $0.sets[i].at = nowMs() } } } label: {

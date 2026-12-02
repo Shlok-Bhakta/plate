@@ -1,5 +1,5 @@
 // A finished workout in Today's Exercise section: name, time, each exercise's work sets grouped by weight
-// ("65 lb ⑤⑤⑤") and what the Watch recorded of it. Tap to edit; swipe for Again and Delete. An Apple Watch
+// ("65 lb ⑤⑤⑤", a record starred) and what the Watch recorded of it. Tap to edit; swipe for Again and Delete. An Apple Watch
 // workout on its own (the elliptical, a run) gets HealthWorkoutRow: its activity, time, energy and heart rate.
 import SwiftUI
 
@@ -7,6 +7,7 @@ struct WorkoutRow: View {
     var workout: Workout
     /// The Apple Watch's recording of the same session, if it made one.
     var watch: Workout?
+    @Environment(Store.self) private var store
     @Environment(\.units) private var units
     @State private var confirmDelete = false
 
@@ -21,8 +22,11 @@ struct WorkoutRow: View {
                     Text(subtitle).font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
                 }
                 .accessibilityElement(children: .combine)
+                let records = Training.records(in: workout, history: store.workouts)
                 VStack(spacing: Space.xs) {
-                    ForEach(Array(workout.exercises.enumerated()), id: \.offset) { _, exercise in row(exercise) }
+                    ForEach(Array(workout.exercises.enumerated()), id: \.offset) { i, exercise in
+                        row(exercise, records: Set(records.filter { $0.exercise == i }.map(\.set)))
+                    }
                 }
                 if let watch { WatchLine(workout: watch) }
             }
@@ -53,7 +57,7 @@ struct WorkoutRow: View {
         return parts.joined(separator: " · ")
     }
 
-    private func row(_ exercise: WorkoutExercise) -> some View {
+    private func row(_ exercise: WorkoutExercise, records: Set<Int>) -> some View {
         HStack(alignment: .center, spacing: Space.m) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(exercise.name).font(.body)
@@ -63,20 +67,22 @@ struct WorkoutRow: View {
             }
             Spacer(minLength: Space.s)
             VStack(alignment: .trailing, spacing: 6) {
-                let groups = Training.groups(exercise.workSets)
+                let groups = Training.workGroups(exercise)
                 if groups.isEmpty { Text("No sets").font(.subheadline).foregroundStyle(.tertiary) }
                 ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
                     HStack(spacing: 4) {
                         Text(label(exercise, group.weightKg))
                             .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
                             .padding(.trailing, 4)
-                        ForEach(Array(group.sets.enumerated()), id: \.offset) { _, s in SetPill(workSet: s, kind: exercise.kind) }
+                        ForEach(group.sets, id: \.self) { i in
+                            SetPill(workSet: exercise.sets[i], kind: exercise.kind, isRecord: records.contains(i))
+                        }
                     }
                 }
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibility(exercise))
+        .accessibilityLabel(accessibility(exercise, records: records))
     }
 
     /// "65 lb", "BW", "hold", or "max" for a max effort.
@@ -84,10 +90,10 @@ struct WorkoutRow: View {
         e.isMaxEffort ? "max" : Training.load(kg, e.kind, units.weight)
     }
 
-    private func accessibility(_ e: WorkoutExercise) -> String {
-        let sets = Training.groups(e.workSets).map { g in
-            "\(label(e, g.weightKg)): " + g.sets.map { s in
-                s.reps.map { Training.amount($0, e.kind) + (s.isRecord ? ", new best" : "") } ?? "not done"
+    private func accessibility(_ e: WorkoutExercise, records: Set<Int>) -> String {
+        let sets = Training.workGroups(e).map { g in
+            "\(label(e, g.weightKg)): " + g.sets.map { i in
+                e.sets[i].reps.map { Training.amount($0, e.kind) + (e.sets[i].isRecord || records.contains(i) ? ", new best" : "") } ?? "not done"
             }.joined(separator: ", ")
         }
         return ([e.name] + sets).joined(separator: ". ")
@@ -136,7 +142,10 @@ struct HealthWorkoutRow: View {
         .dayShifted()
         .accessibilityElement(children: .combine)
         .swipeActions(edge: .trailing) {
-            Button(role: .destructive) { confirmHide = true } label: { Label("Hide", systemImage: "eye.slash") }
+            // The phone's own read isn't a row to hide; the server's copy replaces it within the hour.
+            if !workout.isFromPhone {
+                Button(role: .destructive) { confirmHide = true } label: { Label("Hide", systemImage: "eye.slash") }
+            }
         }
         .confirmationDialog("Hide \(workout.name)?", isPresented: $confirmHide, titleVisibility: .visible) {
             Button("Hide", role: .destructive) { WorkoutCenter.shared.delete(workout.id) }

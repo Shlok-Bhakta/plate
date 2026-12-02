@@ -1,12 +1,15 @@
 // Today's Exercise section, after the meals: the selected day's workouts only (Plate lifts, with the Watch's
-// recording of one folded into it, and Apple Watch workouts on their own), the workout in progress, and on
-// today the routine's next session with Start. No history: aggregates are for the agent (`food workout`), and
-// the bodyweight test's progress is in Trends. Picking a program the first time makes it a synced routine.
+// recording of one folded into it, and Apple Watch workouts on their own, read on the phone until the server's
+// copy arrives), the workout in progress, and on today the routine's next session with Start, under the last
+// few days' newest Watch workout while today has none. No history: aggregates are for the agent
+// (`food workout`), and the bodyweight test's progress is in Trends. Picking a program the first time makes it
+// a synced routine.
 import SwiftUI
 
 struct ExerciseSection: View {
     var day: String
     @Environment(Store.self) private var store
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("train.routine") private var routineID = ""
     @State private var editingRoutines = false
     @State private var pickingProgram = false
@@ -27,8 +30,15 @@ struct ExerciseSection: View {
                 .listRowSeparator(.hidden)
                 .listRowInsets(EdgeInsets(top: 12, leading: Space.l, bottom: 4, trailing: 6))
                 .modifier(Sheets(routineID: $routineID, editingRoutines: $editingRoutines, pickingProgram: $pickingProgram))
+                .task(id: day) { await PhoneWorkouts.refresh() }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { Task { await PhoneWorkouts.refresh() } }
+                }
             ForEach(done) { w in
                 if w.isFromHealth { HealthWorkoutRow(workout: w) } else { WorkoutRow(workout: w, watch: watch[w.id]) }
+            }
+            if isToday && done.isEmpty && active == nil, let recent = store.recentHealthWorkout(before: day) {
+                RecentHealthRow(workout: recent)
             }
             if let active {
                 ActiveWorkoutRow(workout: active)
@@ -60,7 +70,7 @@ struct ExerciseSection: View {
             Text("Exercise").font(.headline)
             Spacer(minLength: 8)
             let minutes = done.reduce(0) { $0 + $1.duration() } / 60
-            let active = store.healthDay(day)?.activeKcal
+            let active = store.activity(for: day).activeKcal
             let parts = (minutes > 0 ? ["\(minutes) min"] : []) + (active.map { ["\(Fmt.whole($0)) kcal"] } ?? [])
             if !parts.isEmpty {
                 Text(parts.joined(separator: " · "))
@@ -85,6 +95,14 @@ struct ExerciseSection: View {
                 .disabled(store.activeWorkout != nil)
             Button { center.startTest() } label: { Label(Training.testName, systemImage: "figure.core.training") }
                 .disabled(store.activeWorkout != nil)
+            Menu("Quick 15") {
+                ForEach(Training.Quick15.allCases) { kind in
+                    Button { center.startQuick15(kind) } label: {
+                        Label(kind.title, systemImage: kind == .mobility ? "figure.flexibility" : "bolt.heart")
+                    }
+                    .disabled(store.activeWorkout != nil && kind != .mobility)
+                }
+            }
             Section("Stretch") {
                 ForEach(StretchKind.allCases) { kind in
                     Button { center.stretching = StretchRequest(kind: kind) } label: {
@@ -101,6 +119,33 @@ struct ExerciseSection: View {
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("Workout options")
+    }
+}
+
+/// "🚶 Walking · Yesterday · 102 min · 713 kcal": the last few days' newest Watch workout, while today has none.
+/// Tapping it goes to that day.
+private struct RecentHealthRow: View {
+    var workout: Workout
+    @Environment(Router.self) private var router
+
+    var body: some View {
+        let stats = HealthWorkoutRow.stats(workout, duration: true).filter { $0.label == "Time" || $0.label == "Active kcal" }
+        Button { router.day = workout.day } label: {
+            Label {
+                Text(([workout.name, Days.title(workout.day)] + stats.map(\.text)).joined(separator: " · "))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            } icon: {
+                Image(systemName: HealthWorkoutRow.symbol(workout.activity))
+            }
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+        }
+        .buttonStyle(.plain)
+        .dayShifted()
+        .accessibilityLabel("\(workout.name), \(Days.title(workout.day))" + stats.map { ", \($0.value) \($0.label)" }.joined())
+        .accessibilityHint("Shows that day")
     }
 }
 
@@ -141,6 +186,7 @@ private struct UpNextRow: View {
     @Environment(Store.self) private var store
     @Environment(\.units) private var units
     @State private var session: Int?
+    @AppStorage(Training.smallestPlateKey) private var smallestPlate = 0.0
 
     private var center: WorkoutCenter { .shared }
     private var next: Int { Training.nextSession(for: routine, in: store.workouts) }
@@ -198,12 +244,26 @@ private struct UpNextRow: View {
     }
 }
 
-/// "Squat          65 lb  3×5", "Push-up  BW  3×12", "Plank  3×0:35"
+/// "Squat          65 lb  3×5", "Push-up  BW  3×12", "Plank  3×0:35", and under a lift that's stalled three
+/// times, why it's lighter today.
 private extension UpNextRow {
     func plannedRow(_ e: RoutineExercise) -> some View {
-        let planned = Training.planned(e, history: store.workouts, unit: units.weight)
+        let planned = Training.planned(e, history: store.workouts, unit: units.weight, smallestPlate: smallestPlate)
         let target = planned.workSets.first?.target ?? e.reps
-        return HStack(spacing: Space.s) {
+        let deload = e.kind == .weight ? Training.deload(of: e.name, in: store.workouts, unit: units.weight,
+                                                         smallestPlate: smallestPlate) : nil
+        return VStack(alignment: .leading, spacing: 2) {
+            plannedLine(e, planned: planned, target: target)
+            if let deload {
+                Label("Stalled \(deload.stalls)× at \(Training.weight(deload.fromKg, units.weight)) · 10% off to build back up",
+                      systemImage: "arrow.down.right")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func plannedLine(_ e: RoutineExercise, planned: WorkoutExercise, target: Int) -> some View {
+        HStack(spacing: Space.s) {
             Text(e.name).font(.subheadline)
             Spacer(minLength: Space.s)
             if e.kind != .hold {
@@ -288,7 +348,7 @@ private struct ProgramPicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
             Text("Pick a program").font(.system(.title, design: .rounded, weight: .bold))
-            Text("Plate works out each session from your last one: a little more weight (or a rep more, or a few seconds longer) when every set hits its target, the same when one doesn't.")
+            Text("Plate works out each session from your last one: a little more weight (or a rep more, or a few seconds longer) when every set hits its target, the same when one doesn't, and 10% off a lift that's stalled three times running.")
                 .font(.subheadline).foregroundStyle(.secondary)
             ForEach(Training.presets(units.weight), id: \.name) { preset in
                 Button { pick(preset) } label: { programRow(preset) }
