@@ -258,7 +258,7 @@ struct PlateStrip: View {
     }
 
     private func label(_ load: (plates: [Double], left: Double)) -> String {
-        if load.plates.isEmpty { return "Empty bar" }
+        if load.plates.isEmpty { return load.left > 0.01 ? "\(Fmt.trim(load.left)) unavailable per side" : "Empty bar" }
         let plates = load.plates.map(Fmt.trim).joined(separator: " · ")
         return "\(plates) per side" + (load.left > 0.01 ? " (+\(Fmt.trim(load.left)))" : "")
     }

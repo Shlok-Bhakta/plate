@@ -24,6 +24,16 @@ enum Training {
         guard step > 0 else { return kg }
         return (kg / step).rounded() * step
     }
+    /// A barbell weight rounded around the bar, since plates change only the weight above it.
+    static func snapBarbell(_ kg: Double, unit: BodyWeightUnit, step: Double, up: Bool = false) -> Double {
+        let bar = barKg(unit)
+        guard step > 0, kg > bar else { return max(kg, bar) }
+        let jumps = (kg - bar) / step
+        return bar + (up ? jumps.rounded(.up) : (jumps + 1e-9).rounded()) * step
+    }
+
+    /// Machines use weight stacks rather than an Olympic bar and plates.
+    static func isMachine(_ name: String) -> Bool { sameExercise(name, "Lat Pulldown") }
     /// "65" or "62.5": a weight in the display unit, to a tenth.
     static func weightValue(_ kg: Double, _ unit: BodyWeightUnit) -> String {
         Fmt.trim((unit.fromKg(kg) * 10).rounded() / 10)
@@ -146,7 +156,8 @@ enum Training {
 
     /// The newest workout with a max effort done, so Up next can say when the test is due.
     static func lastTest(in workouts: [Workout]) -> Workout? {
-        workouts.filter { w in !w.deleted && w.exercises.contains { $0.workSets.contains { $0.max && $0.isDone } } }
+        workouts.filter { w in !w.deleted && sameExercise(w.name, testName)
+            && w.exercises.contains { $0.workSets.contains { $0.max && $0.isDone } } }
             .max { $0.startedAt < $1.startedAt }
     }
 
@@ -213,12 +224,15 @@ enum Training {
     /// Linear progression: last time's weight plus the increment if it all went to plan, else the same weight,
     /// or a deload after it's stalled there three sessions running.
     static func plannedKg(_ exercise: RoutineExercise, history: [Workout], unit: BodyWeightUnit, smallestPlate: Double = 0) -> Double {
+        let machine = isMachine(exercise.name)
         guard let last = lastPerformance(of: exercise.name, in: history) else {
-            return exercise.weightKg ?? startingKg(exercise.name, unit)
+            let kg = exercise.weightKg ?? startingKg(exercise.name, unit)
+            return machine ? kg : snapBarbell(kg, unit: unit, step: loadStepKg(unit, smallestPlate: smallestPlate))
         }
-        if let deload = deload(of: exercise.name, in: history, unit: unit, smallestPlate: smallestPlate) { return deload.toKg }
-        let next = last.succeeded ? last.weightKg + exercise.incrementKg : last.weightKg
-        return snap(next, to: loadStepKg(unit, smallestPlate: smallestPlate))
+        if !machine, let deload = deload(of: exercise.name, in: history, unit: unit, smallestPlate: smallestPlate) { return deload.toKg }
+        guard last.succeeded else { return last.weightKg }
+        let next = last.weightKg + exercise.incrementKg
+        return machine ? next : snapBarbell(next, unit: unit, step: loadStepKg(unit, smallestPlate: smallestPlate), up: exercise.incrementKg > 0)
     }
 
     /// Sessions in a row that missed a work set, newest first, at the newest session's weight: Starting
@@ -255,7 +269,9 @@ enum Training {
     static func deload(of name: String, in workouts: [Workout], unit: BodyWeightUnit, smallestPlate: Double = 0) -> Deload? {
         guard let stuck = stalls(of: name, in: workouts), stuck.count >= stallsBeforeDeload else { return nil }
         let kg = stuck.weightKg, step = loadStepKg(unit, smallestPlate: smallestPlate), bar = barKg(unit)
-        var to = min(snap(kg * deloadShare, to: step), kg - step)
+        var to = kg >= bar - 0.01
+            ? min(snapBarbell(kg * deloadShare, unit: unit, step: step), snapBarbell(kg - step, unit: unit, step: step))
+            : min(snap(kg * deloadShare, to: step), kg - step)
         if kg >= bar - 0.01 { to = max(to, bar) }
         guard to > 0.01, to < kg - 0.01 else { return nil }
         return Deload(fromKg: kg, toKg: to, stalls: stuck.count)
@@ -306,7 +322,7 @@ enum Training {
         var sets = [WorkoutSet(weightKg: bar, target: 5, warmup: true), WorkoutSet(weightKg: bar, target: 5, warmup: true)]
         var last = bar
         for (share, reps) in [(0.4, 5), (0.6, 3), (0.8, 2)] {
-            let kg = snap(workKg * share, to: step)
+            let kg = snapBarbell(workKg * share, unit: unit, step: step)
             guard kg > last + 0.01, kg < workKg - 0.01 else { continue }
             sets.append(WorkoutSet(weightKg: kg, target: reps, warmup: true))
             last = kg
@@ -326,8 +342,10 @@ enum Training {
         }
         let kg = plannedKg(exercise, history: history, unit: unit, smallestPlate: smallestPlate)
         let work = (0..<exercise.sets).map { _ in WorkoutSet(weightKg: kg, target: exercise.reps) }
-        return WorkoutExercise(name: exercise.name, restS: exercise.restS, incrementKg: exercise.incrementKg, warmup: exercise.warmup,
-                               sets: (exercise.warmup ? warmups(workKg: kg, unit: unit, smallestPlate: smallestPlate) : []) + work)
+        let barbell = !isMachine(exercise.name)
+        return WorkoutExercise(name: exercise.name, restS: exercise.restS, incrementKg: exercise.incrementKg,
+                               warmup: barbell && exercise.warmup,
+                               sets: (barbell && exercise.warmup ? warmups(workKg: kg, unit: unit, smallestPlate: smallestPlate) : []) + work)
     }
 
     static func makeWorkout(routine: Routine, session: Int, history: [Workout], unit: BodyWeightUnit, day: String,
@@ -418,6 +436,9 @@ enum Training {
                           smallestPlate: Double = 0) {
         guard e.sets.indices.contains(index) else { return }
         let warmup = e.sets[index].warmup
+        let oldTop = e.workWeightKg
+        let generated = oldTop.map { warmups(workKg: $0, unit: unit, smallestPlate: smallestPlate) } ?? []
+        let warmupsWereGenerated = e.warmupSets == generated
         switch scope {
         case .set:
             e.sets[index].weightKg = kg
@@ -428,7 +449,8 @@ enum Training {
         case .all:
             for i in e.sets.indices where e.sets[i].warmup == warmup { e.sets[i].weightKg = kg }
         }
-        if !warmup && e.warmup && !e.warmupSets.contains(where: \.isDone), let top = e.workWeightKg {
+        if warmup { e.warmup = false }
+        if !warmup && e.warmup && warmupsWereGenerated && !e.warmupSets.contains(where: \.isDone), let top = e.workWeightKg {
             e.sets = warmups(workKg: top, unit: unit, smallestPlate: smallestPlate) + e.sets.filter { !$0.warmup }
         }
     }
@@ -650,7 +672,9 @@ enum Training {
     /// Only plates at or above the configured smallest plate are named.
     static func plateBreakdown(_ kg: Double, unit: BodyWeightUnit, smallestPlate: Double = 0) -> String? {
         guard let load = platesPerSide(kg, unit: unit, smallestPlate: smallestPlate) else { return nil }
-        guard !load.plates.isEmpty else { return "Empty bar" }
+        guard !load.plates.isEmpty else {
+            return load.left > 0.01 ? "Per side: \(Fmt.trim(load.left)) unavailable" : "Empty bar"
+        }
         let plates = load.plates.map(Fmt.trim).joined(separator: " + ")
         return "Per side: \(plates)" + (load.left > 0.01 ? " (\(Fmt.trim(load.left)) unavailable)" : "")
     }

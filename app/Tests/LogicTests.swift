@@ -1191,8 +1191,10 @@ do {
           "135 lb warm-ups: \(warm.map { Training.weightValue($0.weightKg, .lb) })")
     check(Training.warmups(workKg: 20, unit: .kg).isEmpty, "no warm-ups at the bar")
     let coarseWarm = Training.warmups(workKg: 135 * lb, unit: .lb, smallestPlate: 5)
-    check(coarseWarm.map { Training.weightValue($0.weightKg, .lb) } == ["45", "45", "50", "80", "110"],
+    check(coarseWarm.map { Training.weightValue($0.weightKg, .lb) } == ["45", "45", "55", "85", "105"],
           "warm-ups use 10 lb loadable jumps")
+    check(near(Training.snapBarbell(50 * lb, unit: .lb, step: 10 * lb, up: true), 55 * lb),
+          "loadable weights are bar plus whole plate jumps")
 
     // Plates and display.
     check(Training.platesPerSide(135 * lb, unit: .lb).map { $0.plates } == [45], "135 lb is a 45 a side")
@@ -1203,6 +1205,8 @@ do {
           "plate breakdown uses only available 5 lb plates")
     check(Training.plateBreakdown(45 * lb, unit: .lb, smallestPlate: 5) == "Empty bar",
           "the warm-up empty bar is explicit")
+    check(Training.plateBreakdown(50 * lb, unit: .lb, smallestPlate: 5) == "Per side: 2.5 unavailable",
+          "an unavailable remainder is not called an empty bar")
     check(Training.platesPerSide(130 * lb, unit: .lb, smallestPlate: 5).map { $0.left } == 2.5,
           "plate display reports an unloadable remainder without 2.5s")
     check(Training.platesPerSide(102.5, unit: .kg).map { $0.plates } == [25, 15, 1.25], "102.5 kg: 25, 15, 1.25")
@@ -1239,6 +1243,12 @@ do {
     check(fresh.warmupSets.map { Training.weightValue($0.weightKg, .lb) } == ["45", "45", "60"], "warm-ups follow the top weight")
     Training.setWeight(60 * lb, in: &fresh, from: 4, scope: .all, unit: .lb)
     check(fresh.workSets.allSatisfy { near($0.weightKg, 60 * lb) } && fresh.workSets[0].reps == 5, "all sets, keeping what's done")
+    var editedWarmups = Training.planned(RoutineExercise(name: "Squat", incrementKg: 5 * lb, weightKg: 135 * lb), history: [], unit: .lb)
+    editedWarmups.sets[0].target = 7
+    editedWarmups.sets.remove(at: 1)
+    Training.setWeight(145 * lb, in: &editedWarmups, from: editedWarmups.sets.count - 1, scope: .all, unit: .lb)
+    check(editedWarmups.warmupSets.first?.target == 7 && editedWarmups.warmupSets.count == 4,
+          "edited and removed warm-ups survive a work-weight edit")
 
 
     // Apple Watch copies: read their fields, and fold into the Plate workout they recorded.
@@ -1361,8 +1371,9 @@ do {
     }
     let pushups = RoutineExercise(name: "Push-up", kind: .bodyweight, reps: 8, increment: 1)
     check(Training.plannedTarget(pushups, history: []) == 8, "no history: the routine's reps")
-    let test = session(10, [done("Push-up", .bodyweight, target: 0, reps: [20], max: true),
+    var test = session(10, [done("Push-up", .bodyweight, target: 0, reps: [20], max: true),
                             done("Plank", .hold, target: 0, reps: [62], max: true)])
+    test.name = Training.testName
     check(Training.plannedTarget(pushups, history: [test]) == 12, "after a test: 60% of the best")
     let plank30 = RoutineExercise(name: "Plank", kind: .hold, reps: 30, increment: 5)
     check(Training.plannedTarget(plank30, history: [test]) == 35, "a hold starts at 60% to 5 s")
@@ -1381,8 +1392,12 @@ do {
     check(next.exercises[0].sets[0].target == 20 && next.exercises[0].sets[0].max, "push-ups: beat 20")
     check(next.exercises[1].sets[0].capS == 60 && next.exercises[1].sets[0].target == 0, "sit-ups in a minute, no best yet")
     check(Training.lastTest(in: [test, good])?.id == test.id, "the last test")
-    let retest = session(1, [done("Push-up", .bodyweight, target: 20, reps: [26], max: true),
+    var quickMax = session(0, [done("Push-up", .bodyweight, target: 0, reps: [30], max: true)])
+    quickMax.name = "Quick 15 · Push-ups"
+    check(Training.lastTest(in: [test, quickMax])?.id == test.id, "a Quick 15 max effort is not a bodyweight test")
+    var retest = session(1, [done("Push-up", .bodyweight, target: 20, reps: [26], max: true),
                              done("Plank", .hold, target: 62, reps: [58], max: true)])
+    retest.name = Training.testName
     let progress = Training.progress(in: [retest, good, test, short])
     check(progress.map(\.name) == ["Push-up", "Plank"], "the test's order")
     check(progress[0].points.map(\.value) == [20, 26] && progress[0].change == 6 && progress[0].bestValue == 26,
@@ -1457,6 +1472,17 @@ do {
           "10% off, to a loadable weight")
     check(near(Training.plannedKg(kgSquat, history: stalled, unit: .kg), 92.5), "the plan deloads")
     check(near(Training.plannedKg(kgSquat, history: Array(stalled.prefix(3)), unit: .kg), 102.5), "two misses: the same again")
+    let coarseSuccess = [lift(1, kg: 45 * UnitFactor.kgPerLb, reps: [5, 5, 5])]
+    let lbSquat = RoutineExercise(name: "Squat", incrementKg: 5 * UnitFactor.kgPerLb)
+    check(near(Training.plannedKg(lbSquat, history: coarseSuccess, unit: .lb, smallestPlate: 5), 55 * UnitFactor.kgPerLb),
+          "a positive increment advances to the next loadable bar weight")
+    let coarseMiss = [lift(1, kg: 50 * UnitFactor.kgPerLb, reps: [5, 4, 3])]
+    check(near(Training.plannedKg(lbSquat, history: coarseMiss, unit: .lb, smallestPlate: 5), 50 * UnitFactor.kgPerLb),
+          "a miss preserves the exact prior weight")
+    let pulldown = RoutineExercise(name: "Lat Pulldown", sets: 3, reps: 8, incrementKg: 5 * UnitFactor.kgPerLb, warmup: false, weightKg: 50 * UnitFactor.kgPerLb)
+    let pulldownNext = Training.planned(pulldown, history: [lift(1, "Lat Pulldown", kg: 50 * UnitFactor.kgPerLb, reps: [8, 8, 8], target: 8)], unit: .lb, smallestPlate: 5)
+    check(near(pulldownNext.workWeightKg, 55 * UnitFactor.kgPerLb) && pulldownNext.warmupSets.isEmpty && Training.isMachine(pulldownNext.name),
+          "lat pulldown uses its increment without bar snapping or warm-ups")
     let rebuilt = stalled + [lift(1, kg: 92.5, reps: [5, 5, 5])]
     check(Training.deload(of: "Squat", in: rebuilt, unit: .kg) == nil && near(Training.plannedKg(kgSquat, history: rebuilt, unit: .kg), 95),
           "after the deload it climbs again")

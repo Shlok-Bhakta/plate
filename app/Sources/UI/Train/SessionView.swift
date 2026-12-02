@@ -368,7 +368,7 @@ struct WeightTarget: Identifiable {
         self.set = set
         title = e.name
         subtitle = (s.warmup ? "Warm-up \(number)" : "Set \(number)") + (e.kind == .bodyweight ? " · added weight" : "")
-        plates = e.kind == .weight
+        plates = e.kind == .weight && !Training.isMachine(e.name)
         kg = s.weightKg
         stepKg = e.incrementKg.flatMap { $0 > 0 ? $0 : nil } ?? Training.stepKg(unit)
         scope = s.warmup || s.isDone ? .set : .remaining
@@ -391,6 +391,7 @@ private struct ExerciseCard: View {
     var change: ((inout WorkoutExercise) -> Void) -> Void
     var remove: () -> Void
     var move: (Int) -> Void
+    @AppStorage(Training.smallestPlateKey) private var smallestPlate = 0.0
 
     private let workColumns = [GridItem(.adaptive(minimum: 62, maximum: 76), spacing: Space.s, alignment: .leading)]
 
@@ -419,7 +420,7 @@ private struct ExerciseCard: View {
                             VStack(spacing: 3) {
                                 WarmupChip(workSet: exercise.sets[i], weight: Training.weightValue(exercise.sets[i].weightKg, unit)) { tap(i) }
                                     .contextMenu { setMenu(i) }
-                                PlateBreakdownLabel(kg: exercise.sets[i].weightKg, unit: unit)
+                                if !Training.isMachine(exercise.name) { PlateBreakdownLabel(kg: exercise.sets[i].weightKg, unit: unit) }
                             }
                         }
                     }
@@ -439,7 +440,7 @@ private struct ExerciseCard: View {
                                   weight: label.value, unit: label.unit,
                                   tap: { tap(i) }, editWeight: exercise.kind == .hold || s.max ? nil : { editWeight(i) })
                             .contextMenu { setMenu(i) }
-                        if exercise.kind == .weight { PlateBreakdownLabel(kg: s.weightKg, unit: unit) }
+                        if exercise.kind == .weight && !Training.isMachine(exercise.name) { PlateBreakdownLabel(kg: s.weightKg, unit: unit) }
                     }
                 }
             }
@@ -515,7 +516,11 @@ private struct ExerciseCard: View {
                 Label("Not done", systemImage: "arrow.uturn.backward")
             }
         }
-        Button(role: .destructive) { change { _ = $0.sets.remove(at: i) } } label: { Label("Remove set", systemImage: "minus.circle") }
+        Button(role: .destructive) { change {
+            let removedWarmup = $0.sets[i].warmup
+            _ = $0.sets.remove(at: i)
+            if removedWarmup { $0.warmup = false }
+        } } label: { Label("Remove set", systemImage: "minus.circle") }
     }
 
     private var menu: some View {
@@ -543,7 +548,7 @@ private struct ExerciseCard: View {
                 }
             } label: { Label("Rest", systemImage: "timer") }
             if exercise.kind == .weight && exercise.warmupSets.isEmpty {
-                Button { change { e in e.warmup = true; e.sets = Training.warmups(workKg: e.workWeightKg ?? 0, unit: unit) + e.sets } } label: {
+                Button { change { e in e.warmup = true; e.sets = Training.warmups(workKg: e.workWeightKg ?? 0, unit: unit, smallestPlate: smallestPlate) + e.sets } } label: {
                     Label("Add warm-up sets", systemImage: "flame")
                 }
             } else if !exercise.warmupSets.isEmpty && !exercise.warmupSets.contains(where: \.isDone) {

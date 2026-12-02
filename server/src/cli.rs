@@ -418,6 +418,16 @@ fn routine_text(r: &Value) -> String {
     out
 }
 
+fn validate_routine_numbers(rest: Option<f64>, increment: Option<f64>) -> Result<(), &'static str> {
+    if rest.is_some_and(|v| !v.is_finite()) || increment.is_some_and(|v| !v.is_finite()) {
+        Err("rest and increment must be finite numbers")
+    } else { Ok(()) }
+}
+
+fn supports_weight_increment(exercise: &Value) -> bool {
+    !matches!(exercise["kind"].as_str(), Some("bodyweight" | "hold"))
+}
+
 fn routine_command(args: &Args, json_out: bool) -> Result<(), String> {
     let mut list = routines()?;
     match args.pos(0) {
@@ -434,15 +444,25 @@ fn routine_command(args: &Args, json_out: bool) -> Result<(), String> {
         Some("set") => {
             let key = args.pos(1).ok_or_else(|| args.usage("food routine set needs a routine id and exercise name"))?;
             let exercise = args.pos(2).ok_or_else(|| args.usage("food routine set needs an exercise name"))?;
-            let rest = args.number("rest")?.map(|v| v.round() as i64);
+            let rest_number = args.number("rest")?;
+            let rest = rest_number.map(|v| v.round() as i64);
             let increment = match (args.number("increment-kg")?, args.number("increment-lb")?) {
                 (Some(_), Some(_)) => return Err(args.usage("use only one of --increment-kg and --increment-lb")),
                 (Some(v), None) => Some(v), (None, Some(v)) => Some(v * 0.453_592_37), (None, None) => None,
             };
+            validate_routine_numbers(rest_number, increment).map_err(|message| args.usage(message))?;
             if rest.is_none() && increment.is_none() { return Err(args.usage("set --rest seconds and/or --increment-lb/--increment-kg")); }
             if rest.is_some_and(|v| v < 0) || increment.is_some_and(|v| v < 0.0) { return Err(args.usage("rest and increment cannot be negative")); }
             let session_filter = args.get("session").map(str::to_lowercase);
             let r = routine_match(&mut list, key)?;
+            let matched: Vec<&Value> = r["sessions"].as_array().into_iter().flatten()
+                .filter(|s| session_filter.as_ref().is_none_or(|wanted| s["name"].as_str().unwrap_or("").to_lowercase().contains(wanted)))
+                .flat_map(|s| s["exercises"].as_array().into_iter().flatten())
+                .filter(|e| e["name"].as_str().unwrap_or("").eq_ignore_ascii_case(exercise)).collect();
+            if matched.is_empty() { return Err(format!("no {exercise:?} exercise matched in that routine")); }
+            if increment.is_some() && matched.iter().any(|e| !supports_weight_increment(e)) {
+                return Err(args.usage("weight increments cannot be set for bodyweight or hold exercises"));
+            }
             let mut changed = 0;
             for session in r["sessions"].as_array_mut().into_iter().flatten() {
                 if session_filter.as_ref().is_some_and(|wanted| !session["name"].as_str().unwrap_or("").to_lowercase().contains(wanted)) { continue; }
@@ -552,7 +572,8 @@ fn work_sets(exercise: &Value) -> Vec<Value> {
 /// The day of the newest workout with a max effort done.
 fn last_test_day(workouts: &[Value]) -> Option<String> {
     live_lifts(workouts).into_iter().rev()
-        .find(|w| w["exercises"].as_array().is_some_and(|list| list.iter().any(|e| {
+        .find(|w| w["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case("Bodyweight test"))
+            && w["exercises"].as_array().is_some_and(|list| list.iter().any(|e| {
             work_sets(e).iter().any(|s| s["max"] == true && s["reps"].is_number())
         })))
         .and_then(|w| w["day"].as_str().map(str::to_string))
@@ -1487,7 +1508,7 @@ mod tests {
     #[test]
     fn bodyweight_progress_and_text() {
         let set = |reps: i64, target: i64, max: bool| json!({"weight_kg": 0, "reps": reps, "target": target, "max": max});
-        let w = |day: &str, at: i64, exercises: Value| json!({"day": day, "started_at": at, "name": "W", "exercises": exercises});
+        let w = |day: &str, at: i64, exercises: Value| json!({"day": day, "started_at": at, "name": "Bodyweight test", "exercises": exercises});
         let workouts = vec![
             w("2026-11-20", 3, json!([{"name": "Push-up", "kind": "bodyweight", "sets": [set(26, 20, true)]},
                                       {"name": "Plank", "kind": "hold", "sets": [set(58, 62, true)]}])),
@@ -1512,6 +1533,10 @@ mod tests {
         assert_eq!(bodyweight_progress(&mixed).len(), 3, "a Plank in reps and a Plank in seconds are two trends");
         assert_eq!((p[2]["tested"].clone(), p[2]["best"].clone()), (json!(false), json!(10.0)));
         assert_eq!(last_test_day(&workouts).as_deref(), Some("2026-11-20"));
+        let mut quick = w("2026-11-21", 5, json!([{"name": "Push-up", "kind": "bodyweight", "sets": [set(30, 0, true)]}]));
+        quick["name"] = json!("Quick 15 · Push-ups");
+        assert_eq!(last_test_day(&[workouts.clone(), vec![quick]].concat()).as_deref(), Some("2026-11-20"),
+                   "a Quick 15 max effort is not the bodyweight test");
         let text = progress_text(&p, Some("2026-11-20"));
         assert!(text.contains("next due 2026-12-18"), "{text}");
         assert!(text.contains("Plank          1:02 -> 0:58  -0:04  best 1:02"), "{text}");
@@ -1626,5 +1651,11 @@ mod tests {
         let shown = routine_text(routine);
         assert!(shown.contains("Starting Strength") && shown.contains("Squat  3x5  rest 180s"), "{shown}");
         assert!(routine_match(&mut rows, "missing").is_err());
+        assert_eq!(validate_routine_numbers(Some(f64::NAN), None), Err("rest and increment must be finite numbers"));
+        assert_eq!(validate_routine_numbers(None, Some(f64::INFINITY)), Err("rest and increment must be finite numbers"));
+        let bodyweight = json!({"name": "Push-up", "kind": "bodyweight"});
+        let hold = json!({"name": "Plank", "kind": "hold"});
+        assert!(!supports_weight_increment(&bodyweight) && !supports_weight_increment(&hold),
+            "bodyweight and hold matches reject weight increments before mutation");
     }
 }

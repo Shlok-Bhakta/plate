@@ -24,7 +24,7 @@ struct ExerciseSection: View {
         let folded = Set(watch.values.map(\.id))
         let done = all.filter { !$0.isActive && !folded.contains($0.id) }.sorted { $0.startedAt < $1.startedAt }
         let active = isToday ? store.activeWorkout : nil
-        let lifted = done.contains { !$0.isFromHealth }
+        let lifted = done.contains { !$0.isFromHealth && $0.routineID == routine?.id }
         Section {
             header(done)
                 .listRowSeparator(.hidden)

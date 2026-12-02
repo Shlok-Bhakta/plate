@@ -137,7 +137,8 @@ struct ExerciseSummarySection: View {
 
     var body: some View {
         let workouts = store.workouts(on: day).filter { !$0.deleted }
-        let minutes = workouts.filter { !$0.isActive }.reduce(0) { $0 + $1.duration() } / 60
+        let folded = Set(Training.watchRecordings(workouts).values.map(\.id))
+        let minutes = workouts.filter { !$0.isActive && !folded.contains($0.id) }.reduce(0) { $0 + $1.duration() } / 60
         let kcal = store.activity(for: day).activeKcal
         Section {
             Button {
