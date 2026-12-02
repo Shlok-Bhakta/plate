@@ -53,6 +53,9 @@ final class HealthDaysPush {
         types.insert(HKQuantityType(.height))
         types.insert(HKCharacteristicType(.dateOfBirth))
         types.insert(HKCharacteristicType(.biologicalSex))
+        // For PhoneWorkouts: Watch workouts on Today, with their heart rate.
+        types.insert(HKObjectType.workoutType())
+        types.insert(HKQuantityType(.heartRate))
         return types
     }
 

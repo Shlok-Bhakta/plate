@@ -53,7 +53,10 @@ struct TodayView: View {
             .environment(\.dayShift, shift)
             .navigationTitle(Days.title(day))
             .toolbar { toolbar }
-            .refreshable { await store.syncNow() }
+            .refreshable {
+                await PhoneWorkouts.refresh()
+                await store.syncNow()
+            }
             .navigationDestination(for: TodayRoute.self) { route in
                 switch route {
                 case .settings: SettingsView()
@@ -92,10 +95,10 @@ struct TodayView: View {
                 .listRowInsets(EdgeInsets(top: 20, leading: Space.l, bottom: Space.l, trailing: Space.l))
                 .simultaneousGesture(daySwipe)
         }
+        ExerciseSummarySection(day: day).id("exercise")
         ForEach(Meal.allCases) { meal in
             MealSection(meal: meal, day: day, summary: summary).id(meal.rawValue)
         }
-        ExerciseSection(day: day).id("exercise")
         if let goals = store.goals, !summary.isEmpty {
             Section { NutrientsInsightCard(day: day, summary: summary, goals: goals) }.id("nutrients")
         }

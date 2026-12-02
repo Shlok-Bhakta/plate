@@ -138,6 +138,7 @@ final class HealthSync: ObservableObject {
     /// the once-a-day full sync, and only when it's due.
     func wake(for type: HKSampleType) async {
         if UIApplication.shared.applicationState == .active {
+            if type == HKObjectType.workoutType() { await PhoneWorkouts.refresh() }
             await enqueue(type)
         } else if dailySyncDue && !busy {
             Breadcrumbs.drop("daily sync from background wake")

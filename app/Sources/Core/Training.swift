@@ -1,17 +1,24 @@
 // The training logic behind Exercise and the workout screen, kept pure so the logic tests cover it: the built-in programs,
 // which session is next, linear progression (add the increment after every work set hit its target, else
-// repeat the weight), warm-up sets, the rest timer, set bubbles' tap cycle and the plate math. Bodyweight
-// exercises and holds progress the same way in reps or seconds, and the bodyweight test (one max effort of
-// each) sets their baselines and shows how they've grown.
+// repeat the weight, and take 10% off after three stalls in a row), warm-up sets, the rest timer, set bubbles'
+// tap cycle and the plate math. Bodyweight exercises and holds progress the same way in reps or seconds, and
+// the bodyweight test (one max effort of each) sets their baselines and shows how they've grown. Records
+// (a set never beaten at its weight and reps) and the estimated one-rep max show how the lifts are going.
 import Foundation
 
 enum Training {
+    static let smallestPlateKey = "train.smallestPlate"
     // MARK: Units
 
     /// An Olympic bar: 45 lb, or 20 kg.
     static func barKg(_ unit: BodyWeightUnit) -> Double { unit == .lb ? 45 * UnitFactor.kgPerLb : 20 }
     /// The smallest usual jump on the bar: 5 lb, or 2.5 kg.
     static func stepKg(_ unit: BodyWeightUnit) -> Double { unit == .lb ? 5 * UnitFactor.kgPerLb : 2.5 }
+    /// The smallest loadable jump when `smallestPlate` is one plate's displayed weight.
+    /// Zero preserves Plate's usual 2.5 lb / 1.25 kg plates.
+    static func loadStepKg(_ unit: BodyWeightUnit, smallestPlate: Double = 0) -> Double {
+        smallestPlate > 0 ? unit.toKg(smallestPlate * 2) : stepKg(unit)
+    }
     /// A weight rounded to the nearest `step` (kg), so warm-ups land on loadable numbers.
     static func snap(_ kg: Double, to step: Double) -> Double {
         guard step > 0 else { return kg }
@@ -49,11 +56,13 @@ enum Training {
         func lift(_ name: String, sets: Int, reps: Int = 5, jumps: Double = 1, rest: Int = 180) -> RoutineExercise {
             RoutineExercise(name: name, sets: sets, reps: reps, restS: rest, incrementKg: step * jumps)
         }
+        var pull = lift("Lat Pulldown", sets: 3, reps: 8, rest: 90)
+        pull.warmup = false
         let ss = Routine(name: "Starting Strength", sessions: [
-            RoutineSession(name: "Workout A", exercises: [lift("Squat", sets: 3), lift("Bench Press", sets: 3),
-                                                          lift("Deadlift", sets: 1, jumps: 2)]),
-            RoutineSession(name: "Workout B", exercises: [lift("Squat", sets: 3), lift("Overhead Press", sets: 3),
-                                                          lift("Deadlift", sets: 1, jumps: 2)]),
+            RoutineSession(name: "Workout A", exercises: [lift("Squat", sets: 3, rest: 120), lift("Bench Press", sets: 3, rest: 90),
+                                                          lift("Deadlift", sets: 1, jumps: 2, rest: 120), pull]),
+            RoutineSession(name: "Workout B", exercises: [lift("Squat", sets: 3, rest: 120), lift("Overhead Press", sets: 3, rest: 90),
+                                                          lift("Deadlift", sets: 1, jumps: 2, rest: 120), pull]),
         ])
         let sl = Routine(name: "StrongLifts 5×5", sessions: [
             RoutineSession(name: "Workout A", exercises: [lift("Squat", sets: 5, rest: 150), lift("Bench Press", sets: 5, rest: 150),
@@ -74,10 +83,10 @@ enum Training {
             RoutineExercise(name: name, kind: .hold, sets: sets, reps: seconds, increment: 5, restS: 60)
         }
         return Routine(name: "Bodyweight", sessions: [
-            RoutineSession(name: "Workout A", exercises: [reps("Push-up", 8), reps("Air Squat", 15, by: 2), reps("Sit-up", 12),
-                                                          hold("Plank", 30)]),
-            RoutineSession(name: "Workout B", exercises: [reps("Push-up", 8), reps("Lunge", 10), reps("Leg Raise", 10),
-                                                          hold("Side Plank", 20, sets: 2)]),
+            RoutineSession(name: "Workout A", exercises: [reps("Push-up", 8), reps("Air Squat", 15, by: 2),
+                                                          reps("Calf Raise", 15, by: 2), hold("Wall Sit", 30)]),
+            RoutineSession(name: "Workout B", exercises: [reps("Incline Push-up", 10), reps("Reverse Lunge", 10),
+                                                          hold("Dead Hang", 20, sets: 2), hold("Wall Sit", 30)]),
         ])
     }
 
@@ -92,6 +101,44 @@ enum Training {
     static let testName = "Bodyweight test"
     /// How long until the test is worth taking again.
     static let testEveryDays = 28
+
+    /// Short optional sessions available from Today.
+    static func quick15(_ kind: Quick15, unit: BodyWeightUnit, day: String, now: Int = nowMs()) -> Workout? {
+        switch kind {
+        case .pushups:
+            return Workout(day: day, name: "Quick 15 · Push-ups", startedAt: now,
+                           exercises: [WorkoutExercise(name: "Push-up", kind: .bodyweight, restS: 60,
+                                                       sets: [WorkoutSet(weightKg: 0, target: 0, max: true)])])
+        case .plank:
+            return Workout(day: day, name: "Quick 15 · Plank", startedAt: now,
+                           exercises: [WorkoutExercise(name: "Plank", kind: .hold, restS: 60,
+                                                       sets: [WorkoutSet(weightKg: 0, target: 0, max: true)])])
+        case .goblet:
+            let kg = unit == .lb ? unit.toKg(20) : 10
+            return Workout(day: day, name: "Quick 15 · Goblet squat", startedAt: now,
+                           exercises: [WorkoutExercise(name: "Goblet Squat", restS: 60, incrementKg: stepKg(unit),
+                                                       sets: (0..<3).map { _ in WorkoutSet(weightKg: kg, target: 8) })])
+        case .bodyweight:
+            func reps(_ name: String, _ count: Int, sets: Int = 3) -> WorkoutExercise {
+                WorkoutExercise(name: name, kind: .bodyweight, restS: 45,
+                                sets: (0..<sets).map { _ in WorkoutSet(weightKg: 0, target: count) })
+            }
+            return Workout(day: day, name: "Quick 15 · Bodyweight", startedAt: now, exercises: [
+                reps("Incline Push-up", 10), reps("Air Squat", 15), reps("Reverse Lunge", 8), reps("Calf Raise", 15),
+                WorkoutExercise(name: "Wall Sit", kind: .hold, restS: 45,
+                                sets: [WorkoutSet(weightKg: 0, target: 30)]),
+                WorkoutExercise(name: "Dead Hang", kind: .hold, restS: 60,
+                                sets: [WorkoutSet(weightKg: 0, target: 20)]),
+            ])
+        case .mobility: return nil
+        }
+    }
+
+    enum Quick15: String, CaseIterable, Identifiable, Sendable {
+        case pushups, plank, goblet, bodyweight, mobility
+        var id: String { rawValue }
+        var title: String { switch self { case .pushups: "Max push-ups"; case .plank: "Plank"; case .goblet: "Goblet squat · 3×8"; case .bodyweight: "Bodyweight circuit"; case .mobility: "Standing mobility · 10–15 min" } }
+    }
 
     static func testWorkout(history: [Workout], unit: BodyWeightUnit, day: String, now: Int = nowMs()) -> Workout {
         Workout(day: day, name: testName, startedAt: now, exercises: baseline.map { planned($0, history: history, unit: unit) })
@@ -110,7 +157,7 @@ enum Training {
         "Dumbbell Press", "Curl", "Triceps Extension", "Calf Raise",
     ]
     static let bodyweightExercises = [
-        "Push-up", "Sit-up", "Air Squat", "Lunge", "Glute Bridge", "Leg Raise", "Crunch", "Burpee", "Pike Push-up",
+        "Push-up", "Incline Push-up", "Sit-up", "Air Squat", "Lunge", "Reverse Lunge", "Calf Raise", "Glute Bridge", "Leg Raise", "Crunch", "Burpee", "Pike Push-up",
         "Pull-up", "Chin-up", "Dip", "Inverted Row", "Step-up", "Superman",
     ]
     static let holdExercises = ["Plank", "Side Plank", "Hollow Hold", "Wall Sit", "Dead Hang", "Glute Bridge Hold"]
@@ -163,12 +210,55 @@ enum Training {
         return nil
     }
 
-    /// Linear progression: last time's weight plus the increment if it all went to plan, else the same weight.
-    static func plannedKg(_ exercise: RoutineExercise, history: [Workout], unit: BodyWeightUnit) -> Double {
+    /// Linear progression: last time's weight plus the increment if it all went to plan, else the same weight,
+    /// or a deload after it's stalled there three sessions running.
+    static func plannedKg(_ exercise: RoutineExercise, history: [Workout], unit: BodyWeightUnit, smallestPlate: Double = 0) -> Double {
         guard let last = lastPerformance(of: exercise.name, in: history) else {
             return exercise.weightKg ?? startingKg(exercise.name, unit)
         }
-        return last.succeeded ? last.weightKg + exercise.incrementKg : last.weightKg
+        if let deload = deload(of: exercise.name, in: history, unit: unit, smallestPlate: smallestPlate) { return deload.toKg }
+        let next = last.succeeded ? last.weightKg + exercise.incrementKg : last.weightKg
+        return snap(next, to: loadStepKg(unit, smallestPlate: smallestPlate))
+    }
+
+    /// Sessions in a row that missed a work set, newest first, at the newest session's weight: Starting
+    /// Strength's sign of a stall.
+    static let stallsBeforeDeload = 3
+    /// What a deload keeps of the stalled weight.
+    static let deloadShare = 0.9
+
+    static func stalls(of name: String, in workouts: [Workout]) -> (count: Int, weightKg: Double)? {
+        var stalled: (count: Int, weightKg: Double)?
+        for w in workouts.sorted(by: { $0.startedAt > $1.startedAt }) where !w.deleted && !w.isFromHealth {
+            guard let e = w.exercises.first(where: { sameExercise($0.name, name) && $0.kind == .weight
+                && $0.workSets.contains(where: \.isDone) }), let kg = e.workWeightKg else { continue }
+            let missed = !e.workSets.allSatisfy { $0.isDone && !$0.isMissed }
+            guard let newest = stalled else {
+                stalled = (missed ? 1 : 0, kg)
+                if !missed { break }
+                continue
+            }
+            guard missed, abs(kg - newest.weightKg) < 0.01 else { break }
+            stalled?.count += 1
+        }
+        return stalled
+    }
+
+    struct Deload: Equatable, Sendable {
+        var fromKg: Double
+        var toKg: Double
+        var stalls: Int
+    }
+
+    /// Three sessions stuck at a weight: 10% off, rounded to a loadable weight and at least one jump lighter
+    /// (never under the empty bar for a lift on one), to build back up through it.
+    static func deload(of name: String, in workouts: [Workout], unit: BodyWeightUnit, smallestPlate: Double = 0) -> Deload? {
+        guard let stuck = stalls(of: name, in: workouts), stuck.count >= stallsBeforeDeload else { return nil }
+        let kg = stuck.weightKg, step = loadStepKg(unit, smallestPlate: smallestPlate), bar = barKg(unit)
+        var to = min(snap(kg * deloadShare, to: step), kg - step)
+        if kg >= bar - 0.01 { to = max(to, bar) }
+        guard to > 0.01, to < kg - 0.01 else { return nil }
+        return Deload(fromKg: kg, toKg: to, stalls: stuck.count)
     }
 
     /// The newest session with done sets of a bodyweight exercise or hold, max efforts aside: its reps (or
@@ -210,8 +300,8 @@ enum Training {
     /// Starting Strength's warm-ups, for any work weight: the empty bar twice for 5, then 40% for 5, 60% for 3
     /// and 80% for 2, each rounded to a loadable weight and left out when it's no heavier than the one before
     /// or not lighter than the work sets.
-    static func warmups(workKg: Double, unit: BodyWeightUnit) -> [WorkoutSet] {
-        let bar = barKg(unit), step = stepKg(unit)
+    static func warmups(workKg: Double, unit: BodyWeightUnit, smallestPlate: Double = 0) -> [WorkoutSet] {
+        let bar = barKg(unit), step = loadStepKg(unit, smallestPlate: smallestPlate)
         guard workKg >= bar + step - 0.01 else { return [] }
         var sets = [WorkoutSet(weightKg: bar, target: 5, warmup: true), WorkoutSet(weightKg: bar, target: 5, warmup: true)]
         var last = bar
@@ -225,7 +315,7 @@ enum Training {
     }
 
     /// One exercise as planned for today: its warm-ups and work sets.
-    static func planned(_ exercise: RoutineExercise, history: [Workout], unit: BodyWeightUnit) -> WorkoutExercise {
+    static func planned(_ exercise: RoutineExercise, history: [Workout], unit: BodyWeightUnit, smallestPlate: Double = 0) -> WorkoutExercise {
         if exercise.kind != .weight {
             let target = plannedTarget(exercise, history: history)
             let kg = exercise.kind == .hold || exercise.max ? 0 : lastTarget(of: exercise.name, kind: exercise.kind, in: history)?.weightKg ?? exercise.weightKg ?? 0
@@ -234,18 +324,18 @@ enum Training {
             }
             return WorkoutExercise(name: exercise.name, kind: exercise.kind, restS: exercise.restS, sets: sets)
         }
-        let kg = plannedKg(exercise, history: history, unit: unit)
+        let kg = plannedKg(exercise, history: history, unit: unit, smallestPlate: smallestPlate)
         let work = (0..<exercise.sets).map { _ in WorkoutSet(weightKg: kg, target: exercise.reps) }
         return WorkoutExercise(name: exercise.name, restS: exercise.restS, incrementKg: exercise.incrementKg, warmup: exercise.warmup,
-                               sets: (exercise.warmup ? warmups(workKg: kg, unit: unit) : []) + work)
+                               sets: (exercise.warmup ? warmups(workKg: kg, unit: unit, smallestPlate: smallestPlate) : []) + work)
     }
 
     static func makeWorkout(routine: Routine, session: Int, history: [Workout], unit: BodyWeightUnit, day: String,
-                            now: Int = nowMs()) -> Workout {
+                            smallestPlate: Double = 0, now: Int = nowMs()) -> Workout {
         let index = routine.sessions.indices.contains(session) ? session : 0
         let plan = routine.sessions.indices.contains(index) ? routine.sessions[index] : RoutineSession(name: routine.name)
         return Workout(day: day, name: plan.name, routineID: routine.id, session: index, startedAt: now,
-                       exercises: plan.exercises.map { planned($0, history: history, unit: unit) })
+                       exercises: plan.exercises.map { planned($0, history: history, unit: unit, smallestPlate: smallestPlate) })
     }
 
     /// The same exercises and weights again, with nothing done yet. Max efforts aim at the best so far.
@@ -324,7 +414,8 @@ enum Training {
 
     /// A new weight for one set, for it and the work sets after it that aren't done, or for every work set.
     /// Changing a work set's weight before any warm-up is done works the warm-ups out again for the heaviest.
-    static func setWeight(_ kg: Double, in e: inout WorkoutExercise, from index: Int, scope: WeightScope, unit: BodyWeightUnit) {
+    static func setWeight(_ kg: Double, in e: inout WorkoutExercise, from index: Int, scope: WeightScope, unit: BodyWeightUnit,
+                          smallestPlate: Double = 0) {
         guard e.sets.indices.contains(index) else { return }
         let warmup = e.sets[index].warmup
         switch scope {
@@ -338,7 +429,7 @@ enum Training {
             for i in e.sets.indices where e.sets[i].warmup == warmup { e.sets[i].weightKg = kg }
         }
         if !warmup && e.warmup && !e.warmupSets.contains(where: \.isDone), let top = e.workWeightKg {
-            e.sets = warmups(workKg: top, unit: unit) + e.sets.filter { !$0.warmup }
+            e.sets = warmups(workKg: top, unit: unit, smallestPlate: smallestPlate) + e.sets.filter { !$0.warmup }
         }
     }
 
@@ -363,6 +454,95 @@ enum Training {
         return Rest(since: last.at, targetS: restS(after: s, in: e), afterMissed: !s.warmup && s.isMissed)
     }
 
+    // MARK: Records and strength
+
+    /// Epley's estimated one-rep max, w × (1 + reps/30), or the weight itself for a single. Past 12 reps the
+    /// guess is too rough to count.
+    static let e1RMMaxReps = 12
+    static func e1RM(_ kg: Double, reps: Int) -> Double? {
+        guard kg > 0.01, (1...e1RMMaxReps).contains(reps) else { return nil }
+        return reps == 1 ? kg : kg * (1 + Double(reps) / 30)
+    }
+
+    /// A set of a workout, by its exercise's index and its own.
+    struct SetRef: Hashable, Sendable { var exercise: Int; var set: Int }
+
+    /// The done work sets of a lifting exercise that are records: never beaten before, which is no earlier set
+    /// (before this workout, or before it in this one) with as much weight for as many reps or more. A lift's
+    /// first session is its baseline, not a record, and so is anything under 80% of the heaviest it's been,
+    /// so ten reps with the empty bar don't count. A heavier weight or more reps at one is always a record.
+    static func records(in w: Workout, history: [Workout]) -> Set<SetRef> {
+        let earlier = history.filter { !$0.deleted && !$0.isFromHealth && $0.id != w.id && $0.startedAt < w.startedAt }
+        var done: [String: [(kg: Double, reps: Int)]] = [:]
+        var out: Set<SetRef> = []
+        for (i, e) in w.exercises.enumerated() where e.kind == .weight {
+            let key = e.name.trimmingCharacters(in: .whitespaces).lowercased()
+            if done[key] == nil { done[key] = earlier.flatMap { liftedSets(of: e.name, in: $0) } }
+            for (j, s) in e.sets.enumerated() where !s.warmup && s.isDone {
+                guard let reps = s.reps, reps > 0, s.weightKg > 0.01 else { continue }
+                let before = done[key] ?? []
+                let heaviest = before.map(\.kg).max() ?? 0
+                if !before.isEmpty, s.weightKg >= heaviest * 0.8 - 0.01,
+                   !before.contains(where: { $0.kg >= s.weightKg - 0.01 && $0.reps >= reps }) {
+                    out.insert(SetRef(exercise: i, set: j))
+                }
+                done[key, default: []].append((s.weightKg, reps))
+            }
+        }
+        return out
+    }
+
+    /// Days with exercise done: a Plate workout with a done set, or an Apple Watch workout.
+    static func workoutDays(_ workouts: [Workout]) -> Set<String> {
+        Set(workouts.filter { !$0.deleted && ($0.isFromHealth || $0.allSets.contains(where: \.isDone)) }.map(\.day))
+    }
+
+    /// The done work sets with weight and reps of one lift in a workout.
+    private static func liftedSets(of name: String, in w: Workout) -> [(kg: Double, reps: Int)] {
+        w.exercises.filter { sameExercise($0.name, name) && $0.kind == .weight }.flatMap(\.workSets)
+            .compactMap { s in s.reps.flatMap { $0 > 0 && s.weightKg > 0.01 ? (s.weightKg, $0) : nil } }
+    }
+
+    /// A lift over time, for Trends and `food workout progress`: each session's best estimated one-rep max,
+    /// oldest first, and where it stands against body weight.
+    struct LiftProgress: Hashable, Identifiable, Sendable {
+        var name: String
+        var id: String { name.trimmingCharacters(in: .whitespaces).lowercased() }
+        var points: [Point]
+        struct Point: Hashable, Sendable { var day: String; var e1RMKg: Double; var weightKg: Double; var reps: Int }
+        var first: Point { points[0] }
+        var latest: Point { points[points.count - 1] }
+        var bestKg: Double { points.map(\.e1RMKg).max() ?? 0 }
+        var changeKg: Double { latest.e1RMKg - first.e1RMKg }
+        /// The best estimated max over a body weight, as "1.4" times.
+        func perBodyweight(_ kg: Double?) -> Double? { kg.flatMap { $0 > 20 ? bestKg / $0 : nil } }
+    }
+
+    /// Every lift with a done work set of 12 reps or fewer, the most-trained first (then the latest).
+    static func liftProgress(in workouts: [Workout]) -> [LiftProgress] {
+        var byName: [String: LiftProgress] = [:]
+        var lastAt: [String: Int] = [:]
+        for w in workouts.filter({ !$0.deleted && !$0.isFromHealth }).sorted(by: { $0.startedAt < $1.startedAt }) {
+            var seen: [String: LiftProgress.Point] = [:]
+            var names: [String: String] = [:]
+            for e in w.exercises where e.kind == .weight {
+                let key = e.name.trimmingCharacters(in: .whitespaces).lowercased()
+                for s in e.workSets where s.isDone {
+                    guard let reps = s.reps, let max = e1RM(s.weightKg, reps: reps), max > (seen[key]?.e1RMKg ?? 0) else { continue }
+                    seen[key] = .init(day: w.day, e1RMKg: max, weightKg: s.weightKg, reps: reps)
+                    names[key] = names[key] ?? e.name.trimmingCharacters(in: .whitespaces)
+                }
+            }
+            for (key, point) in seen {
+                byName[key, default: LiftProgress(name: names[key] ?? key, points: [])].points.append(point)
+                lastAt[key] = w.startedAt
+            }
+        }
+        return byName.values.sorted { a, b in
+            a.points.count != b.points.count ? a.points.count > b.points.count : (lastAt[a.id] ?? 0) > (lastAt[b.id] ?? 0)
+        }
+    }
+
     // MARK: Showing it
 
     /// Sets grouped by weight in order, as the history card shows them: "45 lb ⑤ · 65 lb ⑤⑤".
@@ -381,6 +561,56 @@ enum Training {
         return out
     }
 
+    /// What a day shows: the synced rows (a hidden Health copy is a deleted one, so it isn't) and the workouts the
+    /// phone read from HealthKit itself (PhoneWorkouts) that the server hasn't copied in yet, so a walk shows when
+    /// the Watch saves it rather than after the next upload and `food health refresh`. A phone workout that
+    /// overlaps a synced Health copy, hidden or not, is that copy; of two phone workouts that overlap (the Watch
+    /// and another app recording the same walk), the Watch's is kept. Newest first (in the given order without any).
+    static func withPhoneWorkouts(_ synced: [Workout], phone: [Workout]) -> [Workout] {
+        var out = synced.filter { !$0.deleted }
+        guard !phone.isEmpty else { return out }
+        var health = synced.filter(\.isFromHealth)
+        let watchFirst = phone.enumerated().sorted { a, b in
+            let (ra, rb) = ((a.element.recordedBy ?? "").contains("Watch"), (b.element.recordedBy ?? "").contains("Watch"))
+            return ra != rb ? ra : a.offset < b.offset
+        }.map(\.element)
+        for p in watchFirst where !health.contains(where: { overlaps($0, p) }) {
+            health.append(p)
+            out.append(p)
+        }
+        return out.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    /// Two sessions sharing more than half the shorter one's time.
+    static func overlaps(_ a: Workout, _ b: Workout) -> Bool {
+        let (aEnd, bEnd) = (a.endedAt ?? a.startedAt, b.endedAt ?? b.startedAt)
+        return (min(aEnd, bEnd) - max(a.startedAt, b.startedAt)) * 2 > min(aEnd - a.startedAt, bEnd - b.startedAt)
+    }
+
+    /// The newest Apple Health workout in the `days` before `day` that isn't the Watch's recording of a Plate
+    /// workout, for Today's Exercise before anything's done: a walk yesterday shouldn't vanish at midnight.
+    static func recentHealthWorkout(before day: String, in workouts: [Workout], days: Int = 3) -> Workout? {
+        let from = Days.add(-days, to: day)
+        let recordings = Set(watchRecordings(workouts).values.map(\.id))
+        return workouts.filter { $0.isFromHealth && !$0.deleted && $0.day < day && $0.day >= from && !recordings.contains($0.id) }
+            .max { $0.startedAt < $1.startedAt }
+    }
+
+    /// "TraditionalStrengthTraining" -> "Traditional Strength Training", as the server names Health workouts.
+    static func activityTitle(_ activity: String) -> String {
+        switch activity {
+        case "": return "Workout"
+        case "HighIntensityIntervalTraining": return "HIIT"
+        default: break
+        }
+        var out = ""
+        for (i, c) in activity.enumerated() {
+            if i > 0 && c.isUppercase { out.append(" ") }
+            out.append(c)
+        }
+        return out
+    }
+
     static func groups(_ sets: [WorkoutSet]) -> [(weightKg: Double, sets: [WorkoutSet])] {
         var out: [(weightKg: Double, sets: [WorkoutSet])] = []
         for s in sets {
@@ -390,17 +620,39 @@ enum Training {
         return out
     }
 
+    /// The same for an exercise's work sets, by their index in it (so a record can be marked).
+    static func workGroups(_ e: WorkoutExercise) -> [(weightKg: Double, sets: [Int])] {
+        var out: [(weightKg: Double, sets: [Int])] = []
+        for i in e.sets.indices where !e.sets[i].warmup {
+            let kg = e.sets[i].weightKg
+            if let last = out.last, abs(last.weightKg - kg) < 0.01 { out[out.count - 1].sets.append(i) }
+            else { out.append((kg, [i])) }
+        }
+        return out
+    }
+
     /// The plates for one side of the bar, heaviest first, in the display unit, and whatever can't be made
     /// with them. nil when the weight is under the bar.
-    static func platesPerSide(_ kg: Double, unit: BodyWeightUnit) -> (plates: [Double], left: Double)? {
+    static func platesPerSide(_ kg: Double, unit: BodyWeightUnit, smallestPlate: Double = 0) -> (plates: [Double], left: Double)? {
         let bar = unit.fromKg(barKg(unit))
         var side = (unit.fromKg(kg) - bar) / 2
         guard side > -0.01 else { return nil }
         var plates: [Double] = []
-        for p in unit == .lb ? [45, 35, 25, 10, 5, 2.5] : [25, 20, 15, 10, 5, 2.5, 1.25] {
+        let available = (unit == .lb ? [45, 35, 25, 10, 5, 2.5] : [25, 20, 15, 10, 5, 2.5, 1.25])
+            .filter { smallestPlate <= 0 || $0 >= smallestPlate - 0.01 }
+        for p in available {
             while side >= p - 0.01 { plates.append(p); side -= p }
         }
         return (plates, max(0, side))
+    }
+
+    /// A set's at-a-glance loading instruction: "Empty bar" or "Per side: 45 + 10 + 2.5".
+    /// Only plates at or above the configured smallest plate are named.
+    static func plateBreakdown(_ kg: Double, unit: BodyWeightUnit, smallestPlate: Double = 0) -> String? {
+        guard let load = platesPerSide(kg, unit: unit, smallestPlate: smallestPlate) else { return nil }
+        guard !load.plates.isEmpty else { return "Empty bar" }
+        let plates = load.plates.map(Fmt.trim).joined(separator: " + ")
+        return "Per side: \(plates)" + (load.left > 0.01 ? " (\(Fmt.trim(load.left)) unavailable)" : "")
     }
 
     /// A bodyweight exercise or hold over time, for Trends and `food workout progress`: each session's best set,

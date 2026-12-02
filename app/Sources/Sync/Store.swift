@@ -60,6 +60,10 @@ final class Store {
     private(set) var recentEntries: [Entry] = []
     /// Live workouts, newest first.
     private(set) var workouts: [Workout] = []
+    /// Health copies the user hid, so the phone's own read of the same workout stays hidden too.
+    private var hiddenHealth: [Workout] = []
+    /// Apple Health workouts of the last week as the phone read them (PhoneWorkouts). Shown, never synced.
+    var phoneWorkouts: [Workout] = []
     /// Live routines, oldest first.
     private(set) var routines: [Routine] = []
 
@@ -236,16 +240,24 @@ final class Store {
 
     func workout(id: String?) -> Workout? { id.flatMap { id in workouts.first { $0.id == id } } }
     func routine(id: String?) -> Routine? { id.flatMap { id in routines.first { $0.id == id } } }
-    /// A day's workouts, Plate's and Apple Health's copies, newest first.
-    func workouts(on day: String) -> [Workout] { workouts.filter { $0.day == day } }
+    /// A day's workouts, Plate's and Apple Health's copies (the server's, else the phone's), newest first.
+    func workouts(on day: String) -> [Workout] {
+        Training.withPhoneWorkouts(workouts.filter { $0.day == day } + hiddenHealth.filter { $0.day == day },
+                                   phone: phoneWorkouts.filter { $0.day == day })
+    }
 
-    /// The day's active energy (Health's total, else its Watch workouts'), against what the goal assumes, and
-    /// the day's weigh-in.
+    /// The newest Apple Health workout in the few days before `day` (Training.recentHealthWorkout).
+    func recentHealthWorkout(before day: String) -> Workout? {
+        Training.recentHealthWorkout(before: day, in: Training.withPhoneWorkouts(workouts + hiddenHealth, phone: phoneWorkouts))
+    }
+
+    /// The day's active energy (Health's total, or its Watch workouts' when that's more: the day's total lags the
+    /// workout the phone just read), against what the goal assumes, and the day's weigh-in.
     func activity(for day: String) -> DayActivity {
         let h = healthDays[day]
         let watch = workouts(on: day).compactMap { $0.isFromHealth ? $0.activeKcal : nil }
-        return DayActivity(activeKcal: h?.activeKcal ?? (watch.isEmpty ? nil : watch.reduce(0, +)),
-                           activeGoal: goals?.basis?.activeKcalAvg14, weightKg: h?.weightKg)
+        let total = watch.isEmpty ? h?.activeKcal : max(h?.activeKcal ?? 0, watch.reduce(0, +))
+        return DayActivity(activeKcal: total, activeGoal: goals?.basis?.activeKcalAvg14, weightKg: h?.weightKg)
     }
 
     /// The newest workout that hasn't been finished.
@@ -901,6 +913,7 @@ final class Store {
 
     private func rebuildTraining() {
         workouts = db.workouts.values.filter { !$0.deleted }.sorted { $0.startedAt > $1.startedAt }
+        hiddenHealth = db.workouts.values.filter { $0.deleted && $0.isFromHealth }
         routines = db.routines.values.filter { !$0.deleted }
             .sorted { ($0.createdAt, $0.name) < ($1.createdAt, $1.name) }
     }

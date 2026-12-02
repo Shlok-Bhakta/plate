@@ -24,6 +24,8 @@ struct SetButton: View {
     var workSet: WorkoutSet
     var kind: ExerciseKind = .weight
     var isNext: Bool
+    /// Never beaten at this weight for these reps (Training.records).
+    var isRecord = false
     var weight: String
     var unit: String
     var tap: () -> Void
@@ -100,6 +102,7 @@ struct SetButton: View {
             switch look {
             case .todo: EmptyView()
             case .next: Text("NEXT").font(.system(size: 9, weight: .bold)).tracking(0.6)
+            case .done where isRecord: Text("PR").font(.system(size: 9, weight: .heavy)).tracking(0.6)
             case .done: Image(systemName: "checkmark").font(.system(size: 10, weight: .heavy))
             case .short(let n): Text("−\(n)").numberFont(11, .bold, relativeTo: .caption2)
             }
@@ -136,7 +139,7 @@ struct SetButton: View {
         }
         switch look {
         case .todo, .next: return "Set, \(workSet.target) \(units), not done" + (look == .next ? ", next" : "")
-        case .done: return "Set, \(workSet.reps ?? workSet.target) of \(workSet.target) \(units), done"
+        case .done: return "Set, \(workSet.reps ?? workSet.target) of \(workSet.target) \(units), done" + (isRecord ? ", personal record" : "")
         case .short(let n): return "Set, \(workSet.reps ?? 0) of \(workSet.target) \(units), \(n) short"
         }
     }
@@ -178,13 +181,14 @@ private struct SetPress: ButtonStyle {
 // MARK: - History pills
 
 /// A done set in the history card: its reps (a hold's time) on a tinted rounded square, starred when a max
-/// effort beat the best before it.
+/// effort beat the best before it or a lift set a record.
 struct SetPill: View {
     var workSet: WorkoutSet
     var kind: ExerciseKind = .weight
+    var isRecord = false
     var body: some View {
         HStack(spacing: 2) {
-            if workSet.isRecord { Image(systemName: "star.fill").font(.system(size: 9, weight: .bold)) }
+            if workSet.isRecord || isRecord { Image(systemName: "star.fill").font(.system(size: 9, weight: .bold)) }
             Text(workSet.reps.map { Training.amount($0, kind) } ?? "–")
         }
         .numberFont(15, .semibold, relativeTo: .subheadline)
@@ -198,14 +202,36 @@ struct SetPill: View {
 
 // MARK: - Plates
 
+/// The compact loading instruction shown beneath every barbell set, including every warm-up.
+struct PlateBreakdownLabel: View {
+    var kg: Double
+    var unit: BodyWeightUnit
+    @AppStorage(Training.smallestPlateKey) private var smallestPlate = 0.0
+
+    var body: some View {
+        if let text = Training.plateBreakdown(kg, unit: unit, smallestPlate: smallestPlate) {
+            Text(text)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(2)
+                .minimumScaleFactor(0.75)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel(text)
+        }
+    }
+}
+
 /// The plates for one side of the bar, drawn to scale-ish, with their numbers: "25 · 10 per side".
 struct PlateStrip: View {
     var kg: Double
     var unit: BodyWeightUnit
     var showsLabel = true
+    @AppStorage(Training.smallestPlateKey) private var smallestPlate = 0.0
 
     var body: some View {
-        if let load = Training.platesPerSide(kg, unit: unit) {
+        if let load = Training.platesPerSide(kg, unit: unit, smallestPlate: smallestPlate) {
             HStack(spacing: 8) {
                 HStack(alignment: .center, spacing: 1.5) {
                     Capsule().fill(Palette.mineral.opacity(0.6)).frame(width: 14, height: 5)

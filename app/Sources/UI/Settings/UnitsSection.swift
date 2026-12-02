@@ -30,6 +30,7 @@ struct UnitsSection: View {
     @AppStorage(Units.Key.food) private var food = Units.localeDefault.food
     @AppStorage(Units.Key.water) private var water = Units.localeDefault.water
     @AppStorage(Units.Key.height) private var height = Units.localeDefault.height
+    @AppStorage(Training.smallestPlateKey) private var smallestPlate = 0.0
 
     private var units: Units { Units(weight: weight, food: food, water: water, height: height) }
 
@@ -54,11 +55,20 @@ struct UnitsSection: View {
             row("Food", $food, FoodWeightUnit.allCases) { $0.symbol }
             row("Water", $water, VolumeUnit.allCases) { $0.symbol }
             row("Height", $height, HeightUnit.allCases) { $0.symbol }
+            LabeledContent("Smallest plates") {
+                Picker("Smallest plates", selection: $smallestPlate) {
+                    Text(weight == .lb ? "2.5 lb" : "1.25 kg").tag(0.0)
+                    Text(weight == .lb ? "5 lb" : "2.5 kg").tag(weight == .lb ? 5.0 : 2.5)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: controlWidth)
+            }
         } header: {
             Text("Units")
         } footer: {
-            Text("Only changes what you see and type; Plate stores everything in metric. Nutrients stay in g and mg, as on US labels.")
+            Text("Plate availability controls loadable jumps, warm-ups and plates per side. The first option keeps the default behavior. Plate stores weights in metric.")
         }
+        .onChange(of: weight) { _, _ in if smallestPlate > 0 { smallestPlate = weight == .lb ? 5 : 2.5 } }
     }
 
     private func row<U: Hashable>(_ title: String, _ value: Binding<U>, _ options: [U], label: @escaping (U) -> String) -> some View {

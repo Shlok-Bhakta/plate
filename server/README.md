@@ -147,6 +147,10 @@ Help never needs the service.
 The CLI talks to the service over the Unix socket, so it works as the user running the service
 (and root). To let another local user log food, add their uid or name to `socket_uids`.
 
+Training routines are agent-editable too: `food routine list`, `food routine show <id-or-name>`,
+and `food routine set <id-or-name> <exercise> --rest 90 --increment-lb 5` update the same synced
+routine the iPhone uses.
+
 ## Goals and health data
 
 Goals start at 2,200 kcal. Give the server a few body facts and they adapt:

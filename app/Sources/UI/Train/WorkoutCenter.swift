@@ -28,13 +28,15 @@ final class WorkoutCenter {
 
     private var store: Store { Store.shared }
     private var unit: BodyWeightUnit { Units.current.weight }
+    private var smallestPlate: Double { UserDefaults.standard.double(forKey: Training.smallestPlateKey) }
 
     // MARK: Starting and finishing
 
     /// Starts the routine's session (or its next one), with the warm-up stretches first when asked.
     func start(_ routine: Routine, session: Int? = nil, stretchFirst: Bool) {
         let index = session ?? Training.nextSession(for: routine, in: store.workouts)
-        let w = Training.makeWorkout(routine: routine, session: index, history: store.workouts, unit: unit, day: Days.today)
+        let w = Training.makeWorkout(routine: routine, session: index, history: store.workouts, unit: unit,
+                                     day: Days.today, smallestPlate: smallestPlate)
         begin(w, stretchFirst: stretchFirst)
     }
 
@@ -47,6 +49,14 @@ final class WorkoutCenter {
     func start(copying source: Workout?, name: String = "Workout") {
         let w = source.map { Training.again($0, history: store.workouts, day: Days.today) } ?? Workout(day: Days.today, name: name)
         begin(w, stretchFirst: false)
+    }
+
+    func startQuick15(_ kind: Training.Quick15) {
+        guard let workout = Training.quick15(kind, unit: unit, day: Days.today) else {
+            stretching = StretchRequest(kind: .mobility)
+            return
+        }
+        begin(workout, stretchFirst: false)
     }
 
     private func begin(_ workout: Workout, stretchFirst: Bool) {
@@ -68,7 +78,7 @@ final class WorkoutCenter {
         guard !quietly else { return }
         Haptics.success()
         let minutes = max(1, w.duration() / 60)
-        let records = w.exercises.flatMap(\.workSets).filter(\.isRecord).count
+        let records = w.exercises.flatMap(\.workSets).filter(\.isRecord).count + Training.records(in: w, history: store.workouts).count
         let detail = records > 0 ? "\(records) new best\(records == 1 ? "" : "s")"
             : w.volumeKg > 0 ? "\(Training.weightValue(w.volumeKg, unit)) \(unit.symbol) lifted"
             : "\(w.doneWorkSets) sets"
@@ -98,8 +108,8 @@ final class WorkoutCenter {
         if w.isActive { scheduleRest(for: w) }
     }
 
-    /// One tap on a set bubble (Training.tap). Doing a set starts the rest; finishing an exercise's last set
-    /// gets a stronger tap.
+    /// One tap on a set bubble (Training.tap). Doing a set starts the rest; a record or finishing an exercise's
+    /// last set gets a stronger tap.
     func tap(_ id: String, exercise: Int, set: Int) {
         guard let w = store.workout(id: id), w.exercises.indices.contains(exercise),
               w.exercises[exercise].sets.indices.contains(set) else { return }
@@ -110,7 +120,8 @@ final class WorkoutCenter {
             if !wasDone { skippedRest = nil }
         }
         guard let after = store.workout(id: id) else { return }
-        if !wasDone && after.exercises[exercise].isComplete { Haptics.success() } else { Haptics.light() }
+        let record = Training.records(in: after, history: store.workouts).contains(Training.SetRef(exercise: exercise, set: set))
+        if !wasDone && (after.exercises[exercise].isComplete || record) { Haptics.success() } else { Haptics.light() }
     }
 
     /// A set's reps (or a hold's seconds) from the hold timer or the max effort sheet; nil makes it not done.
@@ -193,7 +204,7 @@ final class WorkoutCenter {
 
     /// A tapped "Rest's up": back to the workout.
     func openFromNotification() {
-        Router.shared.tab = .today
+        Router.shared.tab = .train
         presented = store.activeWorkout?.id
     }
 }

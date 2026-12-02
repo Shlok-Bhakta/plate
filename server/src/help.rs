@@ -21,6 +21,7 @@ Commands
   goals           targets, plan (cut, maintain, bulk), overrides, body profile, auto or manual
   report          averages, adherence, weakest nutrients and trends over N days
   workout         workouts (lifting, bodyweight, holds, Apple Watch): list, add, progress, rm
+  routine         list/show routines; set an exercise's rest or increment
   agent           AI logging for the app's photos: provider, model, key, prompt, spend (admin)
   query           read-only SQL over the database
   health          import daily weight and activity (CSV or JSON), or refresh from a health server
@@ -453,12 +454,34 @@ Example
   food report --days 14
 "#;
 
+pub const ROUTINE: &str = r#"food routine: inspect and edit the synced programs used by the app.
+
+Usage
+  food routine [list] [--json]
+  food routine show <id-or-exact-name> [--json]
+  food routine set <id-or-exact-name> <exercise> [--session NAME]
+                    [--rest SECONDS] [--increment-lb LB | --increment-kg KG] [--json]
+
+`set` changes every matching exercise in the routine, so Squat in both Starting Strength
+sessions changes together. Use --session to limit it (for example --session "Workout A").
+Names are case-insensitive. The command replaces the complete synced routine and updates its
+timestamp; the phone receives it on the next sync.
+
+Examples
+  food routine list
+  food routine show "Starting Strength"
+  food routine set f4330de0 Squat --rest 120 --increment-lb 10
+  food routine set f4330de0 "Bench Press" --rest 90 --increment-lb 10
+  food routine set f4330de0 "Overhead Press" --rest 90 --increment-lb 10
+  food routine set f4330de0 Deadlift --rest 120 --increment-lb 10
+"#;
+
 pub const WORKOUT: &str = r#"food workout: workouts, the same rows as the app's Train tab.
 
 Usage
   food workout [list] [--date D | --from D --to D] [--json]   (default: the last 30 days)
   food workout add --json < workout.json        (a new workout, or a newer copy of one by id)
-  food workout progress [name...] [--from D] [--json]   (bodyweight baselines and growth)
+  food workout progress [name...] [--from D] [--json]   (lifts' estimated max, bodyweight baselines)
   food workout rm <id>...
 
 A workout is one session, with its exercises and sets inside:
@@ -479,7 +502,13 @@ and it's never a miss. The app's Bodyweight test is one max effort each of Push-
 exact names so they count as the same exercise. Training sessions progress by reps (or 5 s) when
 every set hits its target, and start at 60% of the best max effort. `progress` shows each
 bodyweight exercise and hold from baseline to latest: only max efforts once it's been tested,
-else each session's best set. `add` fills in a new id, now, today
+else each session's best set; and each lift (kind "weight") by its estimated one-rep max
+(Epley, w x (1 + reps/30), from the best set of 12 reps or fewer each session), with its
+heaviest set and "stalls": sessions in a row, newest first, that missed a work set at one
+weight. At 3 the app's next session of a routine takes 10% off ("stalled_kg" x 0.9, rounded to
+5 lb or 2.5 kg, never under the empty bar) to build back up. The app marks a set a PR when no
+earlier one had as much weight for as many reps (a lift's first session is its baseline; under
+80% of the heaviest doesn't count). `add` fills in a new id, now, today
 (or --date via "date": "yesterday") and source "agent"; send the whole workout, since the
 row is replaced. Routines (the programs the app rotates through, like Starting Strength) are
 in `food query "SELECT data FROM routines WHERE deleted = 0"`.
@@ -802,6 +831,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("goals", GOALS),
     ("report", REPORT),
     ("workout", WORKOUT),
+    ("routine", ROUTINE),
     ("agent", AGENT),
     ("query", QUERY),
     ("health", HEALTH),

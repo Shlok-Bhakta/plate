@@ -26,6 +26,7 @@ fn allowed_flags(command: &str) -> Option<(&'static [&'static str], bool)> {
         "food" => (&["favorites", "off"], false),
         "report" => (&["days"], false),
         "workout" => (&["date", "from", "to"], false),
+        "routine" => (&["session", "rest", "increment-kg", "increment-lb"], false),
         "health" => (&["format", "birth-date", "sex", "height-cm"], false),
         "init" => (&["data-dir", "listen", "timezone", "encryption", "force"], false),
         "agent" => (&["base-url", "model", "key-stdin", "auto-log", "max-jobs", "photo", "text", "meal", "date", "yes", "default", "set",
@@ -219,6 +220,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         }
         "goals" => goals_command(&args, json_out)?,
         "workout" => workout_command(&args, json_out)?,
+        "routine" => routine_command(&args, json_out)?,
         "report" => {
             let days = args.number("days")?.unwrap_or(7.0) as i64;
             let reply = call(json!({"cmd": "report", "days": days}))?;
@@ -356,17 +358,21 @@ fn workout_command(args: &Args, json_out: bool) -> Result<(), String> {
             };
             let reply = call(json!({"cmd": "workouts", "from": from, "to": to}))?;
             let names: Vec<String> = args.positional[1..].iter().map(|n| n.trim().to_lowercase()).collect();
-            let mut progress = bodyweight_progress(reply["workouts"].as_array().map(Vec::as_slice).unwrap_or_default());
+            let workouts = reply["workouts"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let mut progress = bodyweight_progress(workouts);
+            let mut lifts = lift_progress(workouts);
             if !names.is_empty() {
                 progress.retain(|p| names.contains(&p["name"].as_str().unwrap_or("").to_lowercase()));
+                lifts.retain(|p| names.contains(&p["name"].as_str().unwrap_or("").to_lowercase()));
             }
-            let last_test = last_test_day(reply["workouts"].as_array().map(Vec::as_slice).unwrap_or_default());
+            let last_test = last_test_day(workouts);
             if json_out {
-                print_json(&json!({"exercises": progress, "last_test": last_test,
+                print_json(&json!({"exercises": progress, "lifts": lifts, "last_test": last_test,
                                    "next_test": last_test.as_deref().and_then(|d| time::add_days(d, TEST_EVERY_DAYS))}));
                 return Ok(());
             }
             print!("{}", progress_text(&progress, last_test.as_deref()));
+            print!("{}", lifts_text(&lifts));
         }
         Some("rm") => {
             if args.positional.len() < 2 { return Err(args.usage("food workout rm needs one or more workout ids")) }
@@ -378,6 +384,83 @@ fn workout_command(args: &Args, json_out: bool) -> Result<(), String> {
             }
         }
         Some(other) => return Err(args.usage(format!("unknown workout command {other:?}; use list, add, progress or rm"))),
+    }
+    Ok(())
+}
+
+fn routines() -> Result<Vec<Value>, String> {
+    Ok(call(json!({"cmd": "sync", "since": 0}))?["routines"].as_array().cloned().unwrap_or_default()
+        .into_iter().filter(|r| r["deleted"] != true).collect())
+}
+
+fn routine_match<'a>(list: &'a mut [Value], id: &str) -> Result<&'a mut Value, String> {
+    let matches: Vec<usize> = list.iter().enumerate().filter(|(_, r)| {
+        r["id"].as_str().is_some_and(|v| v == id || v.starts_with(id))
+            || r["name"].as_str().is_some_and(|v| v.eq_ignore_ascii_case(id))
+    }).map(|(i, _)| i).collect();
+    match matches.as_slice() {
+        [i] => Ok(&mut list[*i]),
+        [] => Err(format!("no routine matches {id:?}")),
+        _ => Err(format!("more than one routine matches {id:?}; use its id")),
+    }
+}
+
+fn routine_text(r: &Value) -> String {
+    let mut out = format!("{}  {}\n", short(&r["id"]), r["name"].as_str().unwrap_or("Routine"));
+    for (si, session) in r["sessions"].as_array().map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
+        out.push_str(&format!("  {}: {}\n", si + 1, session["name"].as_str().unwrap_or("Workout")));
+        for e in session["exercises"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            out.push_str(&format!("    {}  {}x{}  rest {}s  +{:.2} kg\n", e["name"].as_str().unwrap_or("Exercise"),
+                e["sets"].as_i64().unwrap_or(3), e["reps"].as_i64().unwrap_or(5), e["rest_s"].as_i64().unwrap_or(180),
+                e["increment_kg"].as_f64().unwrap_or(0.0)));
+        }
+    }
+    out
+}
+
+fn routine_command(args: &Args, json_out: bool) -> Result<(), String> {
+    let mut list = routines()?;
+    match args.pos(0) {
+        None | Some("list") => {
+            if json_out { print_json(&json!({"routines": list})); }
+            else if list.is_empty() { println!("no routines"); }
+            else { for r in &list { println!("{}  {}", short(&r["id"]), r["name"].as_str().unwrap_or("Routine")); } }
+        }
+        Some("show") => {
+            let key = args.pos(1).ok_or_else(|| args.usage("food routine show needs an id or exact name"))?;
+            let r = routine_match(&mut list, key)?;
+            if json_out { print_json(r); } else { print!("{}", routine_text(r)); }
+        }
+        Some("set") => {
+            let key = args.pos(1).ok_or_else(|| args.usage("food routine set needs a routine id and exercise name"))?;
+            let exercise = args.pos(2).ok_or_else(|| args.usage("food routine set needs an exercise name"))?;
+            let rest = args.number("rest")?.map(|v| v.round() as i64);
+            let increment = match (args.number("increment-kg")?, args.number("increment-lb")?) {
+                (Some(_), Some(_)) => return Err(args.usage("use only one of --increment-kg and --increment-lb")),
+                (Some(v), None) => Some(v), (None, Some(v)) => Some(v * 0.453_592_37), (None, None) => None,
+            };
+            if rest.is_none() && increment.is_none() { return Err(args.usage("set --rest seconds and/or --increment-lb/--increment-kg")); }
+            if rest.is_some_and(|v| v < 0) || increment.is_some_and(|v| v < 0.0) { return Err(args.usage("rest and increment cannot be negative")); }
+            let session_filter = args.get("session").map(str::to_lowercase);
+            let r = routine_match(&mut list, key)?;
+            let mut changed = 0;
+            for session in r["sessions"].as_array_mut().into_iter().flatten() {
+                if session_filter.as_ref().is_some_and(|wanted| !session["name"].as_str().unwrap_or("").to_lowercase().contains(wanted)) { continue; }
+                for e in session["exercises"].as_array_mut().into_iter().flatten() {
+                    if !e["name"].as_str().unwrap_or("").eq_ignore_ascii_case(exercise) { continue; }
+                    if let Some(v) = rest { e["rest_s"] = json!(v); }
+                    if let Some(v) = increment { e["increment_kg"] = json!(v); }
+                    changed += 1;
+                }
+            }
+            if changed == 0 { return Err(format!("no {exercise:?} exercise matched in that routine")); }
+            r["updated_at"] = json!(time::now_ms());
+            r.as_object_mut().map(|o| o.remove("version"));
+            let reply = call(json!({"cmd": "mutations", "mutations": [{"table": "routines", "op": "upsert", "row": r}]}))?;
+            if reply["applied"].as_i64().unwrap_or(0) != 1 { return Err("the routine was not updated".into()); }
+            if json_out { print_json(r); } else { println!("updated {changed} exercise entr{}\n{}", if changed == 1 { "y" } else { "ies" }, routine_text(r)); }
+        }
+        Some(other) => return Err(args.usage(format!("unknown routine command {other:?}; use list, show or set"))),
     }
     Ok(())
 }
@@ -545,6 +628,109 @@ fn progress_text(progress: &[Value], last_test: Option<&str>) -> String {
             p["name"].as_str().unwrap_or("?"), value(&p["baseline"]["value"]), value(&p["latest"]["value"]),
             amount_text(change.abs(), kind), value(&p["best"]), points.len(),
             if p["tested"] == true { if points.len() == 1 { "test" } else { "tests" } } else { "sessions" }, history.join(", ")));
+    }
+    out
+}
+
+/// Epley's estimated one-rep max (the app's Training.e1RM): the weight itself for a single, and nothing past
+/// 12 reps, where the guess is too rough.
+fn e1rm(kg: f64, reps: f64) -> Option<f64> {
+    if kg <= 0.01 || !(1.0..=12.0).contains(&reps) { return None }
+    Some(if reps == 1.0 { kg } else { kg * (1.0 + reps / 30.0) })
+}
+
+/// Sessions in a row that missed a work set at the newest weight before the app takes 10% off
+/// (Training.stallsBeforeDeload).
+const STALLS_BEFORE_DELOAD: usize = 3;
+
+/// Lifts over time, as the app's Strength card shows them (Training.liftProgress): each session's best
+/// estimated max, oldest first, the most-trained lift first; the heaviest set; and the stall the app's
+/// deload counts (Training.stalls): sessions in a row, newest first, that missed a work set at one weight.
+fn lift_progress(workouts: &[Value]) -> Vec<Value> {
+    struct Lift { key: String, name: String, points: Vec<(String, f64, f64, f64)>, heaviest: f64, last_at: i64,
+                  point_at: i64, sessions: Vec<(f64, bool)> }
+    let mut lifts: Vec<Lift> = Vec::new();
+    for w in live_lifts(workouts) {
+        let day = w["day"].as_str().unwrap_or("").to_string();
+        let at = w["started_at"].as_i64().unwrap_or(0);
+        let mut touched: Vec<String> = Vec::new();
+        for e in w["exercises"].as_array().cloned().unwrap_or_default() {
+            if e["kind"].as_str().unwrap_or("weight") != "weight" { continue }
+            let name = e["name"].as_str().unwrap_or("?").trim().to_string();
+            let key = name.to_lowercase();
+            let work = work_sets(&e);
+            let done: Vec<(f64, f64)> = work.iter()
+                .filter_map(|s| Some((s["weight_kg"].as_f64().unwrap_or(0.0), s["reps"].as_f64()?))).collect();
+            if done.is_empty() { continue }
+            let i = match lifts.iter().position(|l| l.key == key) {
+                Some(i) => i,
+                None => {
+                    lifts.push(Lift { key: key.clone(), name, points: Vec::new(), heaviest: 0.0, last_at: 0, point_at: 0, sessions: Vec::new() });
+                    lifts.len() - 1
+                }
+            };
+            let lift = &mut lifts[i];
+            for &(kg, reps) in &done {
+                if reps > 0.0 { lift.heaviest = lift.heaviest.max(kg) }
+                let Some(max) = e1rm(kg, reps) else { continue };
+                match lift.points.last_mut() {
+                    Some(p) if touched.contains(&key) => if max > p.1 { *p = (day.clone(), max, kg, reps) },
+                    _ => {
+                        lift.points.push((day.clone(), max, kg, reps));
+                        lift.point_at = at;
+                        touched.push(key.clone());
+                    }
+                }
+            }
+            // The app's stall counts the first of a lift's exercises in a workout.
+            if lift.last_at != at || lift.sessions.is_empty() {
+                let top = done.iter().map(|d| d.0).fold(0.0, f64::max);
+                let missed = work.iter().any(|s| s["max"] != true && match s["reps"].as_f64() {
+                    Some(reps) => reps < s["target"].as_f64().unwrap_or(5.0),
+                    None => true,
+                });
+                lift.sessions.push((top, missed));
+            }
+            lift.last_at = at;
+        }
+    }
+    lifts.retain(|l| !l.points.is_empty());
+    lifts.sort_by(|a, b| b.points.len().cmp(&a.points.len()).then(b.point_at.cmp(&a.point_at)));
+    lifts.into_iter().map(|l| {
+        let (first, last) = (&l.points[0], &l.points[l.points.len() - 1]);
+        let best = l.points.iter().map(|p| p.1).fold(f64::MIN, f64::max);
+        let (newest_kg, _) = *l.sessions.last().unwrap_or(&(0.0, false));
+        let stalls = l.sessions.iter().rev().take_while(|(kg, missed)| *missed && (kg - newest_kg).abs() < 0.01).count();
+        let round = |x: f64| (x * 10.0).round() / 10.0;
+        json!({
+            "name": l.name, "kind": "weight", "sessions": l.points.len(), "heaviest_kg": l.heaviest,
+            "e1rm_kg": {"first": round(first.1), "latest": round(last.1), "best": round(best)},
+            "change_kg": round(last.1 - first.1),
+            "stalls": stalls, "stalled_kg": if stalls > 0 { json!(newest_kg) } else { Value::Null },
+            "points": l.points.iter().map(|p| json!({"day": p.0, "e1rm_kg": round(p.1), "weight_kg": p.2, "reps": p.3})).collect::<Vec<_>>(),
+        })
+    }).collect()
+}
+
+fn lifts_text(lifts: &[Value]) -> String {
+    if lifts.is_empty() { return String::new() }
+    let kg = |v: &Value| crate::store::trim_number(v.as_f64().unwrap_or(0.0));
+    let lb = |v: &Value| crate::store::trim_number((v.as_f64().unwrap_or(0.0) / 0.45359237).round());
+    let mut out = "lifts: estimated one-rep max (Epley, the best set of 12 reps or fewer each session), first to latest\n".to_string();
+    for l in lifts {
+        let e = &l["e1rm_kg"];
+        let change = l["change_kg"].as_f64().unwrap_or(0.0);
+        let sign = if change > 0.0 { "+" } else if change < 0.0 { "-" } else { "±" };
+        let stalls = l["stalls"].as_u64().unwrap_or(0) as usize;
+        let stall = match stalls {
+            0 => String::new(),
+            n if n >= STALLS_BEFORE_DELOAD => format!("  stalled {n}x at {} kg: the app's next session takes 10% off", kg(&l["stalled_kg"])),
+            n => format!("  missed {n}x at {} kg", kg(&l["stalled_kg"])),
+        };
+        out.push_str(&format!("  {:<14} {} -> {} kg ({} -> {} lb)  {sign}{} kg  best {}  heaviest {} kg  {} {}{stall}\n",
+            l["name"].as_str().unwrap_or("?"), kg(&e["first"]), kg(&e["latest"]), lb(&e["first"]), lb(&e["latest"]),
+            crate::store::trim_number(change.abs()), kg(&e["best"]), kg(&l["heaviest_kg"]), l["sessions"],
+            if l["sessions"] == 1 { "session" } else { "sessions" }));
     }
     out
 }
@@ -1337,6 +1523,36 @@ mod tests {
     }
 
     #[test]
+    fn lift_progress_and_text() {
+        let set = |kg: f64, reps: i64| json!({"weight_kg": kg, "reps": reps, "target": 5});
+        let w = |day: &str, at: i64, exercises: Value| json!({"day": day, "started_at": at, "name": "W", "exercises": exercises});
+        let squat = |kg: f64, reps: &[i64]| json!([{"name": "Squat", "sets": reps.iter().map(|r| set(kg, *r)).collect::<Vec<_>>()}]);
+        let workouts = vec![
+            w("2026-11-09", 1, squat(100.0, &[5, 5, 5])),
+            w("2026-11-11", 2, json!([{"name": "Squat", "sets": [{"weight_kg": 20, "reps": 5, "target": 5, "warmup": true},
+                                                                set(102.5, 5), set(102.5, 4), set(102.5, 3)]},
+                                     {"name": "Bench Press", "sets": [set(60.0, 5), set(60.0, 15)]},
+                                     {"name": "Push-up", "kind": "bodyweight", "sets": [set(0.0, 20)]}])),
+            w("2026-11-13", 3, squat(102.5, &[5, 5, 4])),
+            w("2026-11-15", 4, squat(102.5, &[4, 4, 4])),
+            json!({"day": "2026-11-16", "source": "health", "started_at": 5, "exercises": []}),
+        ];
+        let l = lift_progress(&workouts);
+        let names: Vec<&str> = l.iter().map(|x| x["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Squat", "Bench Press"], "lifts only, the most-trained first");
+        assert_eq!((l[0]["e1rm_kg"]["first"].clone(), l[0]["e1rm_kg"]["best"].clone()), (json!(116.7), json!(119.6)));
+        assert_eq!((l[0]["stalls"].clone(), l[0]["stalled_kg"].clone(), l[0]["heaviest_kg"].clone()), (json!(3), json!(102.5), json!(102.5)));
+        assert_eq!(l[1]["points"][0]["reps"], json!(5.0), "15 reps don't estimate a max");
+        assert_eq!(e1rm(100.0, 1.0), Some(100.0));
+        let text = lifts_text(&l);
+        assert!(text.contains("Squat          116.7 -> 116.2 kg (257 -> 256 lb)  -0.5 kg  best 119.6  heaviest 102.5 kg  4 sessions  stalled 3x at 102.5 kg"), "{text}");
+        assert!(text.contains("Bench Press    70 -> 70 kg (154 -> 154 lb)  ±0 kg  best 70  heaviest 60 kg  1 session\n"), "{text}");
+        let fixed = [workouts.clone(), vec![w("2026-11-17", 6, squat(92.5, &[5, 5, 5]))]].concat();
+        assert_eq!(lift_progress(&fixed)[0]["stalls"], json!(0), "a session that went to plan ends the stall");
+        assert_eq!(lifts_text(&[]), "");
+    }
+
+    #[test]
     fn flags_parse() {
         let raw: Vec<String> = ["Burrito", "bowl", "--kcal", "750", "--n", "vit_c=30", "--json", "--meal=lunch"].iter().map(|s| s.to_string()).collect();
         let args = Args::parse("log", &raw).unwrap();
@@ -1397,5 +1613,18 @@ mod tests {
         assert!(error.contains("food --help"), "{error}");
         let error = run(&strings(&["goals", "plan", "shred"])).unwrap_err();
         assert!(error.contains("food goals --help"), "{error}");
+    }
+
+    #[test]
+    fn routine_flags_match_and_show_synced_exercises() {
+        let parsed = Args::parse("routine", &strings(&["set", "f4330de0", "Squat", "--rest", "120", "--increment-lb", "10"])).unwrap();
+        assert_eq!(parsed.number("rest").unwrap(), Some(120.0));
+        let mut rows = vec![json!({"id": "f4330de0-1e71-4cd4-8b08-5610e3899750", "name": "Starting Strength",
+            "sessions": [{"name": "Workout A", "exercises": [{"name": "Squat", "sets": 3, "reps": 5,
+                "rest_s": 180, "increment_kg": 2.26796185}]}]})];
+        let routine = routine_match(&mut rows, "f4330de0").unwrap();
+        let shown = routine_text(routine);
+        assert!(shown.contains("Starting Strength") && shown.contains("Squat  3x5  rest 180s"), "{shown}");
+        assert!(routine_match(&mut rows, "missing").is_err());
     }
 }

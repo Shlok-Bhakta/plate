@@ -17,6 +17,8 @@ struct TrendData {
     var weights: [(day: String, kg: Double, trend: Double)]
     var proteinStreak: Int
     var weeklyWeightRate: Double?
+    /// Days with a workout done (Plate's or the Watch's), for protein on workout days and rest days.
+    var workoutDays: Set<String>
 
     /// `end` is the last day shown (and the highlighted bar); it's today on Trends.
     @MainActor
@@ -32,6 +34,7 @@ struct TrendData {
         }.filter { $0.day <= end })
         proteinStreak = store.proteinStreak
         weeklyWeightRate = store.weeklyWeightRate
+        workoutDays = Training.workoutDays(store.workouts)
     }
 
     var logged: [DaySummary] { summaries.filter { !$0.isEmpty } }
