@@ -259,7 +259,7 @@ DELETE /v1/agent/jobs/ID       -> {"deleted": true, "status"?: "cancelled"}
 ## Quality bar
 
 - The Rust code stays small and plain: small modules, no frameworks beyond `tiny_http`, `rusqlite` (`bundled-sqlcipher-vendored-openssl`), `serde_json`, a small HTTP client (`ureq`) and `libc`. Add tests for sync, last-writer-wins, recipe math, serving scaling and goal math (`cargo test`).
-- The app: no third-party packages. Use SwiftUI, Swift Charts, VisionKit `DataScannerViewController` for barcodes, and Liquid Glass (`glassEffect`, `GlassEffectContainer`, `.buttonStyle(.glass)`, and so on). It must look stunning in light and dark mode.
+- The app: no third-party packages. Use SwiftUI, Swift Charts, an `AVCaptureSession` with a metadata output for barcodes, and Liquid Glass (`glassEffect`, `GlassEffectContainer`, `.buttonStyle(.glass)`, and so on). It must look stunning in light and dark mode.
 
 ## Server notes
 

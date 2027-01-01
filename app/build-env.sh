@@ -37,7 +37,7 @@ plate_load_local_env
 PLATE_BUNDLE_ID="${PLATE_BUNDLE_ID:-com.example.plate}"
 PLATE_MIN_OS=26.0
 PLATE_FLAGS=(-swift-version 5 -parse-as-library -module-name Plate
-  -framework SwiftUI -framework VisionKit -framework AVFoundation -framework MetricKit -framework Charts -framework HealthKit -framework CoreLocation)
+  -framework SwiftUI -framework AVFoundation -framework MetricKit -framework Charts -framework HealthKit -framework CoreLocation)
 
 # Every app source, in a stable order. Sources/Core is pure Foundation (the logic tests compile it alone).
 PLATE_SOURCES=()
