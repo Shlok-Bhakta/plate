@@ -1,5 +1,5 @@
 // Scans a plate://setup QR code (for example from `qrencode -t ansiutf8 "plate://setup?url=...&token=..."`
-// on the server) with the barcode scanner's VisionKit view. Returns the link, or nil when closed.
+// on the server) with the barcode scanner's camera view. Returns the link, or nil when closed.
 import AVFoundation
 import SwiftUI
 
@@ -13,8 +13,7 @@ struct SetupScannerView: View {
         ZStack(alignment: .topLeading) {
             Color.black.ignoresSafeArea()
             if CameraAccess.isScannerAvailable && status == .authorized {
-                DataScannerView(paused: fired, torch: false, onCode: { code, _ in read(code) }, onBounds: { _ in },
-                                symbologies: [.qr])
+                BarcodeCamera(paused: fired, types: [.qr], onCode: { code, _ in read(code) })
                     .ignoresSafeArea()
                 VStack {
                     Spacer()

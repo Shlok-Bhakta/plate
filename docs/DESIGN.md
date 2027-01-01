@@ -358,7 +358,7 @@ This is pushed inside the Add sheet, the Search tab, or Library.
 
 ### 4.4 Barcode scanner
 
-This is a `fullScreenCover` using VisionKit `DataScannerViewController` with EAN-13, EAN-8, UPC-E and Code 128 symbologies, without the system highlight.
+This is a `fullScreenCover` over a live camera (the app's own `AVCaptureSession`) that reads EAN-13, EAN-8, UPC-E and Code 128. VisionKit's `DataScannerViewController` can't be used here: it has no torch control, and turning the torch on through `AVCaptureDevice` freezes it. The torch button lights the torch while the camera keeps scanning.
 
 ```
 ┌─────────────────────────────────────────────┐

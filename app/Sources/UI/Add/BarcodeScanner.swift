@@ -1,81 +1,12 @@
-// DESIGN 4.4 barcode scanner: VisionKit DataScannerViewController (EAN-13, EAN-8, UPC-E, Code 128)
-// without the system highlight, a reticle that snaps to the code, lookup, and a glass result card.
+// DESIGN 4.4 barcode scanner: the live camera (BarcodeCamera: EAN-13, EAN-8, UPC-E, Code 128) with a torch,
+// a reticle that snaps to the code, lookup, and a glass result card.
 // Handles unsupported devices (and the simulator) with manual entry, and a denied camera.
 import AVFoundation
 import SwiftUI
-import Vision
-import VisionKit
-
-struct DataScannerView: UIViewControllerRepresentable {
-    var paused: Bool
-    var torch: Bool
-    var onCode: (String, CGRect) -> Void
-    var onBounds: (CGRect?) -> Void
-    /// Food packages by default; onboarding's setup link scanner reads QR codes.
-    var symbologies: [VNBarcodeSymbology] = [.ean13, .ean8, .upce, .code128]
-
-    func makeUIViewController(context: Context) -> DataScannerViewController {
-        let vc = DataScannerViewController(
-            recognizedDataTypes: [.barcode(symbologies: symbologies)],
-            qualityLevel: .balanced, recognizesMultipleItems: false, isHighFrameRateTrackingEnabled: true,
-            isPinchToZoomEnabled: true, isGuidanceEnabled: false, isHighlightingEnabled: false)
-        vc.delegate = context.coordinator
-        DispatchQueue.main.async { try? vc.startScanning() }
-        return vc
-    }
-
-    func updateUIViewController(_ vc: DataScannerViewController, context: Context) {
-        context.coordinator.parent = self
-        if !paused && !vc.isScanning { try? vc.startScanning() }
-        setTorch(torch)
-    }
-
-    static func dismantleUIViewController(_ vc: DataScannerViewController, coordinator: Coordinator) {
-        vc.stopScanning()
-    }
-
-    private func setTorch(_ on: Bool) {
-        guard let device = AVCaptureDevice.default(for: .video), device.hasTorch,
-              (device.torchMode == .on) != on, (try? device.lockForConfiguration()) != nil else { return }
-        device.torchMode = on ? .on : .off
-        device.unlockForConfiguration()
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
-
-    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
-        var parent: DataScannerView
-        init(parent: DataScannerView) { self.parent = parent }
-
-        private func rect(_ b: RecognizedItem.Bounds) -> CGRect {
-            let xs = [b.topLeft.x, b.topRight.x, b.bottomLeft.x, b.bottomRight.x]
-            let ys = [b.topLeft.y, b.topRight.y, b.bottomLeft.y, b.bottomRight.y]
-            return CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
-        }
-
-        func dataScanner(_ s: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
-            guard !parent.paused else { return }
-            for item in items {
-                if case .barcode(let code) = item, let value = code.payloadStringValue, !value.isEmpty {
-                    parent.onCode(value, rect(code.bounds))
-                    return
-                }
-            }
-        }
-
-        func dataScanner(_ s: DataScannerViewController, didUpdate items: [RecognizedItem], allItems: [RecognizedItem]) {
-            if case .barcode(let code)? = items.first { parent.onBounds(rect(code.bounds)) }
-        }
-
-        func dataScanner(_ s: DataScannerViewController, didRemove items: [RecognizedItem], allItems: [RecognizedItem]) {
-            if allItems.isEmpty { parent.onBounds(nil) }
-        }
-    }
-}
 
 @MainActor
 enum CameraAccess {
-    static var isScannerAvailable: Bool { DataScannerViewController.isSupported }
+    static let isScannerAvailable = CameraSession.hasCamera
     static var status: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .video) }
 }
 
@@ -113,7 +44,7 @@ struct BarcodeScannerView: View {
             } else if status == .denied || status == .restricted {
                 denied
             } else if status == .authorized {
-                DataScannerView(paused: phase != .idle, torch: torch, onCode: detected, onBounds: { r in
+                BarcodeCamera(paused: phase != .idle, torch: torch, onCode: detected, onBounds: { r in
                     if phase == .idle { withAnimation(.spring(duration: 0.3)) { reticle = r } }
                 })
                 .ignoresSafeArea()
@@ -421,11 +352,11 @@ struct BarcodeCaptureView: View {
         ZStack(alignment: .topLeading) {
             Color.black.ignoresSafeArea()
             if CameraAccess.isScannerAvailable && status == .authorized {
-                DataScannerView(paused: fired, torch: false, onCode: { code, _ in
+                BarcodeCamera(paused: fired, onCode: { code, _ in
                     guard !fired else { return }
                     Haptics.medium()
                     deliver(code)
-                }, onBounds: { _ in })
+                })
                 .ignoresSafeArea()
             } else {
                 VStack(spacing: 14) {

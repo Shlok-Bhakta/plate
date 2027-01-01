@@ -5,7 +5,8 @@
 // draft editing math, error copy, photo resizing with EXIF and GPS stripped, the speed settings, elapsed_ms and
 // cancelled jobs, the progress timer, and what a hidden job does when it finishes), and training (workout and
 // routine rows and their sync, the A/B rotation, linear progression, warm-ups, the set tap cycle, rest, plates),
-// and bodyweight training (kinds, holds, max efforts, rep progression, the bodyweight test and its progress).
+// and bodyweight training (kinds, holds, max efforts, rep progression, the bodyweight test and its progress),
+// and the barcode scanner (each code reported once while it's in view, the starting zoom).
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -1576,6 +1577,28 @@ do {
     let fresh = LocationQueue(url: file)
     fresh.append(event(11))
     check(LocationQueue(url: file).events == [event(11)], "a damaged file is set aside, not fatal")
+}
+
+// MARK: Barcode scanner
+
+do {
+    var t = ScanTracker(gap: 1)
+    check(t.read(["A"], at: 0, paused: false) == "A", "a new code is reported")
+    check(stride(from: 0.03, to: 3, by: 0.03).allSatisfy { t.read(["A"], at: $0, paused: false) == nil }, "once, however long it's in view")
+    check(t.read([], at: 3.1, paused: false) == nil && t.read(["A"], at: 3.5, paused: false) == nil, "a few missed frames don't report it again")
+    check(t.read(["A"], at: 5, paused: false) == "A", "out of view for a while, then back: reported again")
+
+    // Result card up, added, scanning resumes with the same package still in front of the camera.
+    for i in 1...100 { _ = t.read(["A"], at: 5 + Double(i) * 0.1, paused: true) }
+    check(t.read(["A"], at: 15.1, paused: false) == nil, "resuming on the same package doesn't look it up again")
+    check(t.read(["B", "A"], at: 15.2, paused: true) == nil, "nothing is reported while paused")
+    check(t.read(["B", "A"], at: 15.3, paused: false) == "B", "the next package is, as soon as scanning resumes")
+    check(t.read(["A", "B"], at: 15.4, paused: false) == nil, "two codes in view don't take turns")
+
+    check(near(ScanZoom.start(fieldOfView: 70, nearestFocus: 240), 1.546, 0.01), "a far-focusing camera starts zoomed in")
+    check(ScanZoom.start(fieldOfView: 70, nearestFocus: 120) == 1, "a close-focusing one doesn't")
+    check(ScanZoom.start(fieldOfView: 70, nearestFocus: -1) == 1, "nor one that doesn't say")
+    check(ScanZoom.start(fieldOfView: 110, nearestFocus: 400) == 2, "never more than 2x")
 }
 
 print("\(checks - failures)/\(checks) checks passed")
