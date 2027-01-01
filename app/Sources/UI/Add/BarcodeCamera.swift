@@ -168,8 +168,9 @@ final class BarcodeSession: NSObject, @unchecked Sendable {
 
     private func applyTorch() {
         withDevice {
-            guard $0.hasTorch, ($0.torchMode == .on) != torch else { return }
+            guard $0.hasTorch else { return }
             if torch {
+                // Even if the mode still says on: an interruption can put the light out without changing it.
                 // Throws (rather than raising an exception) when the phone is too hot for the torch.
                 try? $0.setTorchModeOn(level: AVCaptureDevice.maxAvailableTorchLevel)
             } else {
