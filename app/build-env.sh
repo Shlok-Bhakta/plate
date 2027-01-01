@@ -7,13 +7,15 @@
 #   PLATE_BUNDLE_ID        the app's bundle id (default com.example.plate)
 #   PLATE_SECRETS          path to Secrets.swift, or "none" to build without one
 #   PLATE_HEALTH_SECRETS   path to HealthSecrets.swift, or "none"
-#   PLATE_SECRETS_DIR      another directory to look in for both (Gala's mirror of the project skips
+#   PLATE_LOCATION_SECRETS path to LocationSecrets.swift, or "none"
+#   PLATE_SECRETS_DIR      another directory to look in for all three (Gala's mirror of the project skips
 #                          gitignored files, so the secrets have to be found outside it)
-#   PLATE_REQUIRE_SECRETS  1: ios-build.sh fails unless both secrets files are found
+#   PLATE_REQUIRE_SECRETS  1: ios-build.sh fails unless all three secrets files are found
 #
-# Both secrets files are optional. Secrets.swift (`enum Secrets { static let serverURL, token }`) seeds the
+# The secrets files are optional. Secrets.swift (`enum Secrets { static let serverURL, token }`) seeds the
 # server connection so the app skips onboarding; HealthSecrets.swift (`enum HealthSecrets { static let
-# url: URL, token }`) turns on HealthSync to a separate health server. See Sources/Support/BuildFeatures.swift.
+# url: URL, token }`) turns on HealthSync to a separate health server; LocationSecrets.swift (the same shape,
+# `enum LocationSecrets`) turns on location history to a personal location server. See Sources/Support/BuildFeatures.swift.
 
 plate_load_local_env() {
   local file line key value
@@ -35,7 +37,7 @@ plate_load_local_env
 PLATE_BUNDLE_ID="${PLATE_BUNDLE_ID:-com.example.plate}"
 PLATE_MIN_OS=26.0
 PLATE_FLAGS=(-swift-version 5 -parse-as-library -module-name Plate
-  -framework SwiftUI -framework VisionKit -framework AVFoundation -framework MetricKit -framework Charts -framework HealthKit)
+  -framework SwiftUI -framework VisionKit -framework AVFoundation -framework MetricKit -framework Charts -framework HealthKit -framework CoreLocation)
 
 # Every app source, in a stable order. Sources/Core is pure Foundation (the logic tests compile it alone).
 PLATE_SOURCES=()
@@ -55,22 +57,27 @@ plate_secret_file() {
 }
 plate_secrets() { plate_secret_file Secrets.swift "${PLATE_SECRETS:-}"; }
 plate_health_secrets() { plate_secret_file HealthSecrets.swift "${PLATE_HEALTH_SECRETS:-}"; }
+plate_location_secrets() { plate_secret_file LocationSecrets.swift "${PLATE_LOCATION_SECRETS:-}"; }
 
-# plate_secret_args <Secrets.swift or ""> <HealthSecrets.swift or "">: sets PLATE_SECRET_ARGS to the files
-# and the -D flag for each (PLATE_SECRETS, PLATE_HEALTH_SERVER) that BuildFeatures checks.
+# plate_secret_args <Secrets.swift or ""> <HealthSecrets.swift or ""> <LocationSecrets.swift or "">: sets
+# PLATE_SECRET_ARGS to the files and the -D flag for each (PLATE_SECRETS, PLATE_HEALTH_SERVER, PLATE_LOCATION_SERVER) that BuildFeatures checks.
 plate_secret_args() {
   PLATE_SECRET_ARGS=()
   if [ -n "$1" ]; then PLATE_SECRET_ARGS+=("$1" -D PLATE_SECRETS); fi
   if [ -n "$2" ]; then PLATE_SECRET_ARGS+=("$2" -D PLATE_HEALTH_SERVER); fi
+  if [ -n "${3:-}" ]; then PLATE_SECRET_ARGS+=("$3" -D PLATE_LOCATION_SERVER); fi
 }
 
-# Placeholders for tests, which never need the real tokens. Both URLs are unroutable on purpose, so a
+# Placeholders for tests, which never need the real tokens. The URLs are unroutable on purpose, so a
 # test run can't reach a real server.
 plate_placeholder_secrets() {
   printf 'enum Secrets {\n    static let serverURL = "https://127.0.0.1:9"\n    static let token = "placeholder"\n}\n' > "$1"
 }
 plate_placeholder_health_secrets() {
   printf 'import Foundation\n\nenum HealthSecrets {\n    static let url = URL(string: "https://127.0.0.1:9/ingest")!\n    static let token = "placeholder"\n}\n' > "$1"
+}
+plate_placeholder_location_secrets() {
+  printf 'import Foundation\n\nenum LocationSecrets {\n    static let url = URL(string: "https://127.0.0.1:9/ingest")!\n    static let token = "placeholder"\n}\n' > "$1"
 }
 
 # plate_info_plist <out>: Info.plist with the bundle id filled in (Xcode does this itself from

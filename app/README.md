@@ -91,10 +91,11 @@ with plain `swiftc`. Their settings come from the environment, then `app/local.e
 | `PLATE_BUNDLE_ID` | The bundle id written into Info.plist (default `com.example.plate`). |
 | `PLATE_SECRETS` | Path to an optional `Secrets.swift`, or `none`. |
 | `PLATE_HEALTH_SECRETS` | Path to an optional `HealthSecrets.swift`, or `none`. |
-| `PLATE_SECRETS_DIR` | Another directory to look in for both files. |
-| `PLATE_REQUIRE_SECRETS` | `1`: `ios-build.sh` fails unless both files are found. |
+| `PLATE_LOCATION_SECRETS` | Path to an optional `LocationSecrets.swift`, or `none`. |
+| `PLATE_SECRETS_DIR` | Another directory to look in for all three files. |
+| `PLATE_REQUIRE_SECRETS` | `1`: `ios-build.sh` fails unless all three files are found. |
 
-Both secrets files are optional, gitignored, and looked for in `app/`, `PLATE_SECRETS_DIR` and
+The secrets files are optional, gitignored, and looked for in `app/`, `PLATE_SECRETS_DIR` and
 `~/.config/plate/`:
 
 - `Secrets.swift` builds a server connection into the app, so it skips onboarding (it's saved to the
@@ -115,5 +116,8 @@ Both secrets files are optional, gitignored, and looked for in `app/`, `PLATE_SE
       static let token = "..."
   }
   ```
+- `LocationSecrets.swift` (the same shape, `enum LocationSecrets`) adds Settings → Location history, for
+  people who run a personal location server: with Always access the app posts points and visits there
+  (`Sources/Location`; the format is in `docs/SPEC.md`). Without the file the app never asks for location.
 
 Run the tests with `./ios-test.sh` (`PLATE_SIM_TEST=0` skips the simulator part).

@@ -105,6 +105,7 @@ final class Reminders {
     func backgroundRefresh() async {
         guard schedules else { return }
         Breadcrumbs.drop("reminders: background refresh")
+        LocationTracker.shared.flush()
         await store.syncNow()
         await apply()
         await HealthDaysPush.shared.pushIfDue()

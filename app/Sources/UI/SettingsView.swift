@@ -1,6 +1,6 @@
 // DESIGN 4.10 Settings, pushed from the gear in Today: the server and sync status card (with Change server
 // and Sign out), Apple Health
-// (Settings/HealthSection.swift), App Icon (Settings/AppIconSection.swift), Units, Reminders
+// (Settings/HealthSection.swift), Location (Settings/LocationSection.swift), App Icon (Settings/AppIconSection.swift), Units, Reminders
 // (Settings/RemindersSection.swift), Goals (mode,
 // plan, kcal and macro targets with auto/override badges and inline editors, water, micronutrients,
 // meal split, limits), "How your goal is set" from `goals.basis`, and About. Goal writes go through
@@ -29,6 +29,7 @@ struct SettingsView: View {
                 }
                 .id("agent")
                 HealthSection(showActivity: $showHealthActivity).id("health")
+                LocationSection().id("location")
                 AppIconSection().id("appicon")
                 UnitsSection().id("units")
                 RemindersSection().id("reminders")
@@ -50,16 +51,16 @@ struct SettingsView: View {
             .navigationDestination(isPresented: $showAgent) { AgentSettingsView() }
             .onChange(of: store.goals?.version) { _, v in GoalsRecalc.shared.observe(v) }
             .task {
-                // Debug: -PlateScreen goals | basis | appicon | units | reminders | about | health | micros | mealsplit | limits | healthlog
+                // Debug: -PlateScreen goals | basis | appicon | units | reminders | about | health | location | micros | mealsplit | limits | healthlog
                 switch UserDefaults.standard.string(forKey: "PlateScreen") {
                 case "micros": showMicros = true
                 case "mealsplit": showSplit = true
                 case "limits": showLimits = true
                 case "healthlog": showHealthActivity = true
                 case "agentsettings", "agentinstructions", "agentmodels", "agentspeed": showAgent = true
-                case let target? where ["goals", "basis", "appicon", "units", "reminders", "about", "health"].contains(target):
+                case let target? where ["goals", "basis", "appicon", "units", "reminders", "about", "health", "location"].contains(target):
                     try? await Task.sleep(for: .milliseconds(500))
-                    proxy.scrollTo(target, anchor: ["health", "units", "appicon"].contains(target) ? .center : .top)
+                    proxy.scrollTo(target, anchor: ["health", "location", "units", "appicon"].contains(target) ? .center : .top)
                 default: break
                 }
                 if let key = UserDefaults.standard.string(forKey: "PlateGoalEdit") { expanded = key }

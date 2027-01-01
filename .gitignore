@@ -1,8 +1,10 @@
 # Secrets: optional built-in server and health tokens for the app. Never commit them.
 Secrets.swift
 HealthSecrets.swift
+LocationSecrets.swift
 app/Secrets.swift
 app/HealthSecrets.swift
+app/LocationSecrets.swift
 
 # App: local build settings (bundle id, team, secrets location) and generated or built output.
 app/local.env

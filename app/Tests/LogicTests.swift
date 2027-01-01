@@ -1533,6 +1533,51 @@ do {
     check(TrendMath.proteinSplit(Array(p.prefix(3)), workoutDays: days) == nil, "two of each, or nothing")
 }
 
+// MARK: Location history
+
+do {
+    let chicago = TimeZone(identifier: "America/Chicago")!
+    let t = Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01T00:00:00Z
+    let move = LocationEvent.move(at: t, lat: 1, lon: 2, accuracy: 65, altitude: nil, speed: -1, course: -1, zone: chicago)
+    check(move.tz == -21600 && move.t == 1_767_225_600 && move.speed == nil && move.course == nil, "unknown speed and course are left out")
+    let json = String(decoding: try! JSONEncoder().encode(move), as: UTF8.self)
+    check(!json.contains("null") && !json.contains("speed") && json.contains("\"kind\":\"move\""), "wire format: \(json)")
+    let here = LocationEvent.visit(arrival: t, departure: .distantFuture, lat: 1, lon: 2, accuracy: 20, zone: chicago)
+    check(here?.arrive == 1_767_225_600 && here?.depart == nil, "a stay still going on has no departure")
+    let left = LocationEvent.visit(arrival: .distantPast, departure: t, lat: 1, lon: 2, accuracy: 20, zone: chicago)
+    check(left?.arrive == nil && left?.depart == 1_767_225_600, "a missed arrival is left out")
+    check(LocationEvent.visit(arrival: .distantPast, departure: .distantFuture, lat: 1, lon: 2, accuracy: 20) == nil, "a visit with no times is nothing")
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("plate-location-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("queue.json")
+    func event(_ n: Int) -> LocationEvent { .status("\(n)", at: t, zone: chicago) }
+    let queue = LocationQueue(url: file, limit: 4)
+    for n in 1...3 { queue.append(event(n)) }
+    check(LocationQueue(url: file).events == [event(1), event(2), event(3)], "the queue survives a relaunch, oldest first")
+    check(queue.next(2) == [event(1), event(2)], "a batch is the oldest events")
+    queue.append(event(4)) // arrives while the batch is being sent
+    queue.confirm(2)
+    check(LocationQueue(url: file).events == [event(3), event(4)], "only the sent ones leave")
+    for n in 5...8 { queue.append(event(n)) }
+    check(queue.next(10) == [event(5), event(6), event(7), event(8)], "past the limit the oldest go first")
+
+    // Before the first unlock the file is there but can't be read: it must not be overwritten.
+    try! FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+    let locked = LocationQueue(url: file)
+    locked.append(event(9))
+    check(locked.events == [event(9)], "a locked file still lets events in")
+    try! FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    let count = LocationQueue(url: file).events.count
+    locked.append(event(10))
+    check(count == 6 && locked.events.count == 8 && locked.events.suffix(2) == [event(9), event(10)], "once unlocked, both are kept: \(count), \(locked.events.count)")
+    check(LocationQueue(url: file).events == locked.events, "and saved")
+    try! Data("garbage".utf8).write(to: file)
+    let fresh = LocationQueue(url: file)
+    fresh.append(event(11))
+    check(LocationQueue(url: file).events == [event(11)], "a damaged file is set aside, not fatal")
+}
+
 print("\(checks - failures)/\(checks) checks passed")
 if failures > 0 { exit(1) }
 print("logic tests ok")

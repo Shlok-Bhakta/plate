@@ -1,6 +1,6 @@
 // Plate: the app entry point, crash breadcrumbs and Gala reporting, the Apple Health launch path (HealthSync
 // to a separate health server in builds with HealthSecrets.swift, otherwise HealthDaysPush to the food
-// server), setup links (plate://setup?url=...&token=...), and the debug launch arguments used for demo
+// server), location history in builds with LocationSecrets.swift, setup links (plate://setup?url=...&token=...), and the debug launch arguments used for demo
 // mode and screenshots.
 //
 //   -PlateDemo YES            seed the demo fixture and disable networking
@@ -30,7 +30,7 @@
 //   Library (wave 2): -PlateScreen recipes | foods | recipe (edit a recipe) | newrecipe | picker
 //                     (ingredient picker) | ingredient (amount editor) | recipedetail;
 //                     -PlateSegment favorites|foods|recipes; -PlateLibraryQuery <text>
-//   Settings (wave 2): -PlateScreen goals | basis | appicon | units | about | health (scroll) | micros | mealsplit |
+//   Settings (wave 2): -PlateScreen goals | basis | appicon | units | about | health | location (scroll) | micros | mealsplit |
 //                     limits | healthlog (Apple Health activity);
 //                     -PlateSetIcon E1|D1|D2|D3|D4|E2|E3|E4 switches the home-screen icon a second after launch;
 //                     -PlateGoalEdit <key> opens a goal's inline editor;
@@ -69,6 +69,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             HealthSync.shared.runStartupTest()
             return true
         }
+        if CommandLine.arguments.contains("--location-test") {
+            LocationTracker.shared.runSelfTest()
+            return true
+        }
         let previous = Breadcrumbs.start()
         Self.previousRun = previous
         GalaReporter.start(captureOutput: false, screenshotAfter: 8)
@@ -81,6 +85,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         Reminders.shared.start()
         // Demo mode never touches Health or the network.
         guard !UserDefaults.standard.bool(forKey: "PlateDemo") else { return true }
+        // Before launch ends, so a move or visit that launched the app is delivered.
+        LocationTracker.shared.start()
         if application.applicationState == .background {
             // A HealthKit background wake (or a reminder action) launched the app: sync the food log once so
             // the reminders see what the agent logged. Its own background time, apart from the Health sync's.
@@ -202,7 +208,7 @@ enum DebugLaunch {
             if let e = store.summary(for: router.day).entries(.breakfast).first { router.editing = EntryRef(id: e.id) }
         case "agentsettings", "agentinstructions", "agentmodels", "agentspeed":
             router.todayPath = [.settings]
-        case "settings", "goals", "basis", "appicon", "units", "reminders", "about", "health", "healthlog", "micros", "mealsplit", "limits":
+        case "settings", "goals", "basis", "appicon", "units", "reminders", "about", "health", "location", "healthlog", "micros", "mealsplit", "limits":
             router.todayPath = [.settings]
         case "nutrients": router.todayPath = [.nutrients(day: router.day)]
         case "trends": router.tab = .trends

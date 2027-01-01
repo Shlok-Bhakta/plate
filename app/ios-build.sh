@@ -5,7 +5,7 @@
 #
 # The bundle id and the optional secrets come from build-env.sh (app/local.env or ~/.config/plate/local.env).
 # Without Secrets.swift the app asks for its server on first launch; without HealthSecrets.swift Apple Health
-# goes to the food server. PLATE_REQUIRE_SECRETS=1 makes a missing file an error instead.
+# goes to the food server; without LocationSecrets.swift there's no location history. PLATE_REQUIRE_SECRETS=1 makes a missing file an error instead.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -20,7 +20,9 @@ missing() {
 secrets="$(plate_secrets)" && echo "using secrets from $secrets" || { secrets=""; missing Secrets.swift "the app will ask for its server"; }
 health_secrets="$(plate_health_secrets)" && echo "using health secrets from $health_secrets" \
   || { health_secrets=""; missing HealthSecrets.swift "Apple Health goes to the food server"; }
-plate_secret_args "$secrets" "$health_secrets"
+location_secrets="$(plate_location_secrets)" && echo "using location secrets from $location_secrets" \
+  || { location_secrets=""; missing LocationSecrets.swift "no location history"; }
+plate_secret_args "$secrets" "$health_secrets" "$location_secrets"
 echo "bundle id $PLATE_BUNDLE_ID"
 
 sdk="$(xcrun --sdk iphoneos --show-sdk-path)"

@@ -6,7 +6,7 @@
 # for a device, with the secrets files and without them. 4. Logic tests for Sources/Core on the Mac: serving scaling, nutrient sums, LWW merge,
 # outbox persistence. 5. Health payload and date-format tests on the Mac. 6. In a fresh simulator, HealthKit
 # accepts a read request for every type, and the Health launch path runs for 20 s without crashing
-# (PLATE_SIM_TEST=0 skips this step).
+# A simulated location reaches the location queue (PLATE_SIM_TEST=0 skips this step).
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./build-env.sh
@@ -43,6 +43,7 @@ assert info["NSCameraUsageDescription"]
 assert info["NSHealthShareUsageDescription"]
 assert info["NSHealthUpdateUsageDescription"]
 assert info["NSHealthClinicalHealthRecordsShareUsageDescription"]
+assert info["NSLocationWhenInUseUsageDescription"] and info["NSLocationAlwaysAndWhenInUseUsageDescription"]
 assert "UIUserInterfaceStyle" not in info, "light and dark must both be allowed"
 # Meal reminders: a BGAppRefreshTask reschedules them (no entitlement needed for either key).
 assert info["UIBackgroundModes"] == ["fetch"], info.get("UIBackgroundModes")
@@ -68,13 +69,14 @@ print("app icons ok")
 PY
 
 # Tests never need the real tokens; the typecheck uses them when they're here, so they're known to compile.
-# Then again without either file (a fresh clone, or the Xcode project).
+# Then again without any of them (a fresh clone, or the Xcode project).
 secrets="$(plate_secrets)" || { secrets="$work/Secrets.swift"; plate_placeholder_secrets "$secrets"; }
 health_secrets="$(plate_health_secrets)" || { health_secrets="$work/HealthSecrets.swift"; plate_placeholder_health_secrets "$health_secrets"; }
-plate_secret_args "$secrets" "$health_secrets"
+location_secrets="$(plate_location_secrets)" || { location_secrets="$work/LocationSecrets.swift"; plate_placeholder_location_secrets "$location_secrets"; }
+plate_secret_args "$secrets" "$health_secrets" "$location_secrets"
 nice -n 10 xcrun swiftc -typecheck -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target "arm64-apple-ios${PLATE_MIN_OS}" \
   "${PLATE_FLAGS[@]}" -module-cache-path "$GALA_BUILD_DIR/ModuleCache" "${PLATE_SOURCES[@]}" "${PLATE_SECRET_ARGS[@]}"
-echo "device typecheck ok (with Secrets.swift and HealthSecrets.swift)"
+echo "device typecheck ok (with the secrets files)"
 nice -n 10 xcrun swiftc -typecheck -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target "arm64-apple-ios${PLATE_MIN_OS}" \
   "${PLATE_FLAGS[@]}" -module-cache-path "$GALA_BUILD_DIR/ModuleCache" "${PLATE_SOURCES[@]}"
 echo "device typecheck ok (without secrets files)"
@@ -96,7 +98,8 @@ if [ "${PLATE_SIM_TEST:-1}" = 0 ]; then echo "simulator selftest skipped (PLATE_
 # --selftest and --startup-test. Placeholder tokens and unroutable URLs, so nothing reaches a real server.
 plate_placeholder_secrets "$work/Secrets.swift"
 plate_placeholder_health_secrets "$work/HealthSecrets.swift"
-plate_secret_args "$work/Secrets.swift" "$work/HealthSecrets.swift"
+plate_placeholder_location_secrets "$work/LocationSecrets.swift"
+plate_secret_args "$work/Secrets.swift" "$work/HealthSecrets.swift" "$work/LocationSecrets.swift"
 app="$work/Plate.app"
 mkdir -p "$app"
 plate_info_plist "$app/Info.plist"
@@ -149,4 +152,11 @@ for argument, marker in (("--selftest", "SELFTEST OK"), ("--startup-test", "STAR
             sys.exit(f"{argument} failed")
         print(f"{argument}: healthd unavailable, not counted as a failure")
 PY
-echo "simulator selftest and startup test ok"
+
+# Location history: with Always access and a simulated move, a point reaches the queue (Sources/Location).
+xcrun simctl privacy "$sim" grant location-always "$PLATE_BUNDLE_ID"
+xcrun simctl location "$sim" set 37.3349,-122.0090
+out="$(perl -e 'alarm 60; exec @ARGV' xcrun simctl launch --console-pty --terminate-running-process "$sim" "$PLATE_BUNDLE_ID" --location-test 2>&1 || true)"
+grep LOCATION <<<"$out" || true
+grep -q "LOCATION OK" <<<"$out" || { tail -c 4000 <<<"$out"; echo "--location-test failed"; exit 1; }
+echo "simulator selftest, startup test and location test ok"

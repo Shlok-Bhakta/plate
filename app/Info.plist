@@ -22,6 +22,8 @@
   <key>NSHealthShareUsageDescription</key><string>Plate reads your Health data and sends it only to your own server, so your goals adapt to you. Nothing goes anywhere else.</string>
   <key>NSHealthUpdateUsageDescription</key><string>Plate never writes to Health.</string>
   <key>NSHealthClinicalHealthRecordsShareUsageDescription</key><string>Plate doesn't read clinical records.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>Plate can keep a history of the places you go. It's sent only to your own server.</string>
+  <key>NSLocationAlwaysAndWhenInUseUsageDescription</key><string>With Always, Plate can note when you arrive at, leave and travel between places without being open. It's sent only to your own server.</string>
   <key>UIBackgroundModes</key><array><string>fetch</string></array>
   <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>$(PRODUCT_BUNDLE_IDENTIFIER).reminders</string></array>
   <key>CFBundleURLTypes</key><array><dict>

@@ -142,6 +142,7 @@ struct RootView: View {
             // until launch has registered the observers, and while a sync is running. Without a health
             // server, the daily totals go to the food server instead (at most every 15 minutes).
             guard now == .active && !store.isDemo else { return }
+            LocationTracker.shared.flush()
             if BuildFeatures.healthServer {
                 HealthSync.shared.syncEverything()
             } else {

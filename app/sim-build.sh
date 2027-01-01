@@ -3,7 +3,7 @@
 # Then: xcrun simctl install <udid> <out>/Plate.app && xcrun simctl launch <udid> <bundle id> -PlateDemo YES
 # Uses Secrets.swift when it's found (PLATE_SECRETS=none builds without it, to see onboarding). The
 # simulator never talks to a health server: HealthSecrets.swift is a placeholder when found, and left out
-# with PLATE_HEALTH_SECRETS=none.
+# with PLATE_HEALTH_SECRETS=none. LocationSecrets.swift works the same way (PLATE_LOCATION_SECRETS=none).
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./build-env.sh
@@ -13,7 +13,9 @@ mkdir -p "$out"
 secrets="$(plate_secrets)" || secrets=""
 health_secrets=""
 if plate_health_secrets >/dev/null; then health_secrets="$out/HealthSecrets.swift"; plate_placeholder_health_secrets "$health_secrets"; fi
-plate_secret_args "$secrets" "$health_secrets"
+location_secrets=""
+if plate_location_secrets >/dev/null; then location_secrets="$out/LocationSecrets.swift"; plate_placeholder_location_secrets "$location_secrets"; fi
+plate_secret_args "$secrets" "$health_secrets" "$location_secrets"
 app="$out/Plate.app"
 rm -rf "$app"
 mkdir -p "$app"

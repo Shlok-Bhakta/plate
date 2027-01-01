@@ -161,6 +161,14 @@ Optionally, the app also carries a full Health uploader from an earlier standalo
 - **Secrets:** `app/HealthSecrets.swift` (`enum HealthSecrets { url, token }`, gitignored, mode 600), found by the same lookup as `Secrets.swift`, including `~/.config/plate/HealthSecrets.swift`. After issuing a new health token, update the file and rebuild the app.
 - **Settings → Apple Health** shows the last upload, samples sent in the last run, the permission state, the daily sync, Sync now, and an Activity screen with this run's notes and breadcrumbs.
 
+## Location history (optional)
+
+For people who run a separate personal location server. Only builds with `LocationSecrets.swift` (`enum LocationSecrets { url, token }`, found like the other secrets files) have it; other builds never ask for location. Nothing goes to the Plate server.
+
+- **Source:** `app/Sources/Location/LocationTracker.swift` uses significant-change monitoring (a point after roughly 500 m, at most about every 5 minutes) and visit monitoring (arrivals and departures), never continuous GPS. It needs Always access; iOS relaunches the app for both, so there's no `location` background mode.
+- **Queue:** `Application Support/Plate/location-queue.json` (`Core/LocationEvents.swift`). Events leave it only after the server answers 200. It's sent on every new event, when the app opens, and on background refreshes.
+- **Wire:** `POST {url}` with a bearer token and `{"source": "plate", "events": [...]}`. Times are Unix seconds, `tz` the phone's UTC offset in seconds, and unknown fields are left out: `{"kind": "move", "t", "tz", "lat", "lon", "acc", "alt", "speed", "course"}`, `{"kind": "visit", "arrive", "depart", "tz", "lat", "lon", "acc"}` (sent at arrival without `depart`, and again with it), and `{"kind": "status", "t", "tz", "text"}` when tracking or its permission changes. Resends must be harmless, and one bad event must not fail its batch.
+
 ## CLI (agents)
 
 Every command prints readable text by default and JSON with `--json`. Unless said otherwise, `--date` defaults to today in the server's time zone, and `--meal` defaults from the time of day (before 10:30 breakfast, before 15:00 lunch, before 21:00 dinner, otherwise snack).
